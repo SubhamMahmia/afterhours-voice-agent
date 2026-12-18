@@ -348,7 +348,41 @@ def _ambience_tests():
     print("ambience tests passed")
 
 
+def _transcript_tests():
+    bot = importlib.import_module("plivo_inbound_bot")
+    # Plain user/assistant turns, in order, skipping anything else.
+    text, n = bot.format_transcript([
+        {"role": "developer", "content": "Greet the caller briefly."},
+        {"role": "user", "content": "Hello"},
+        {"role": "assistant", "content": "Namaste, Saroj Dental Clinic, kaise madad karoon?"},
+        {"role": "tool", "content": "{...}"},
+        {"role": "user", "content": "Mujhe appointment chahiye"},
+    ])
+    assert n == 3, n
+    assert text == (
+        "caller: Hello\n"
+        "agent: Namaste, Saroj Dental Clinic, kaise madad karoon?\n"
+        "caller: Mujhe appointment chahiye"
+    ), text
+    # content as a list of parts (universal LLMContext shape)
+    text2, n2 = bot.format_transcript([
+        {"role": "user", "content": [{"type": "text", "text": "Hi there"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "Hello!"}, {"type": "image", "url": "x"}]},
+    ])
+    assert n2 == 2 and text2 == "caller: Hi there\nagent: Hello!", (text2, n2)
+    # empty/blank/malformed entries are skipped, never raise
+    text3, n3 = bot.format_transcript([
+        None, "not a dict", {"role": "user", "content": ""}, {"role": "user"},
+        {"content": "no role"}, {"role": "user", "content": 12345},
+    ])
+    assert n3 == 1 and text3 == "caller: 12345", (text3, n3)  # non-empty stringified content kept
+    assert bot.format_transcript([]) == ("", 0)
+    assert bot.format_transcript(None) == ("", 0)
+    print("transcript tests passed")
+
+
 if __name__ == "__main__":
     _slot_tests()
     _prompt_tests()
     _ambience_tests()
+    _transcript_tests()

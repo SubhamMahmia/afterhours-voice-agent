@@ -114,6 +114,33 @@ def need(name: str) -> str:
     return value
 
 
+def format_transcript(messages) -> tuple[str, int]:
+    """Turn an LLMContext message list into readable 'caller:'/'agent:' lines.
+
+    Defensive by design: skips anything that isn't a clean user/assistant text
+    turn (tool calls, developer notes, malformed entries) and never raises,
+    since this must never be able to break a call. Returns (text, turn_count).
+    """
+    lines = []
+    for msg in messages or []:
+        try:
+            role = str(msg.get("role", "")) if isinstance(msg, dict) else ""
+            content = msg.get("content", "") if isinstance(msg, dict) else ""
+            if isinstance(content, list):
+                text = " ".join(
+                    str(part.get("text", "")) for part in content
+                    if isinstance(part, dict) and part.get("type") == "text"
+                ).strip()
+            else:
+                text = str(content or "").strip()
+            if not text or role not in ("user", "assistant"):
+                continue
+            lines.append(f"{'caller' if role == 'user' else 'agent'}: {text}")
+        except Exception:
+            continue
+    return "\n".join(lines), len(lines)
+
+
 def calendar_hint() -> str:
     """Spell out today's weekday and the next days, so the model never has to work out weekdays itself."""
     today = now_ist().date()
@@ -540,6 +567,40 @@ async def run_bot(
             )
             response.raise_for_status()
 
+    call_started_at = now_ist()
+
+    async def send_transcript() -> None:
+        # Best-effort call logging: must never raise, never delay call teardown, and
+        # never block on a slow/unreachable n8n. Failures are logged and swallowed.
+        if os.getenv('TRANSCRIPT_LOGGING_ENABLED', 'true').lower() != 'true':
+            return
+        url = os.getenv("N8N_DENTAL_WEBHOOK_URL", "").strip()
+        token = os.getenv("N8N_DENTAL_WEBHOOK_TOKEN", "").strip()
+        if not url or not token:
+            return
+        try:
+            transcript_text, turns = format_transcript(context.get_messages(truncate_large_values=True))
+            ended_at = now_ist()
+            payload = {
+                "event": "transcript",
+                "call_id": caller.get("call_uuid", ""),
+                "client_id": client_id,
+                "caller_phone": caller_phone,
+                "started_at": call_started_at.isoformat(),
+                "ended_at": ended_at.isoformat(),
+                "duration_seconds": max(0, int((ended_at - call_started_at).total_seconds())),
+                "turn_count": turns,
+                "transcript_text": transcript_text,
+            }
+            async with httpx.AsyncClient(timeout=8) as client:
+                response = await client.post(
+                    url, json=payload,
+                    headers={os.getenv("N8N_DENTAL_AUTH_HEADER", "Authorization"): token},
+                )
+                response.raise_for_status()
+        except Exception:
+            log.exception("transcript_send_failed; call itself is unaffected")
+
     @transport.event_handler("on_client_connected")
     async def on_connected(_transport, _client):
         await notify_n8n("call_started", caller or {})
@@ -551,6 +612,7 @@ async def run_bot(
         # Worker cancellation closes STT/TTS sockets and stops local state when
         # Plivo sends the stream stop/hangup event.
         await notify_n8n("call_ended", caller or {})
+        await send_transcript()
         await runner.cancel()
 
     await runner.run()
