@@ -124,6 +124,93 @@ def calendar_hint() -> str:
         days.append(f"{label} (today)" if offset == 0 else f"{label} (tomorrow)" if offset == 1 else label)
     return "Calendar: " + "; ".join(days) + ". "
 
+
+class RoomTone:
+    """Soft looping office-style room tone, generated in code (no sound file needed).
+
+    Only ever touches the audio the caller hears. It never raises: on any problem it
+    switches itself off and returns the original audio unchanged.
+    """
+
+    def __init__(self, volume: float = 0.05, seconds: int = 8, seed: int = 7):
+        self.volume = max(0.0, min(float(volume), 0.3))
+        self.seconds = seconds
+        self.seed = seed
+        self.loop = None
+        self.pos = 0
+        self.failed = False
+
+    def start(self, sample_rate: int) -> None:
+        import numpy as np
+        n = int(sample_rate * self.seconds)
+        rng = np.random.default_rng(self.seed)
+        white = rng.standard_normal(n)
+        # low-passed noise (a soft "room" rumble) plus a quieter, brighter layer (air / distant chatter)
+        k = max(2, int(sample_rate / 700))
+        low = np.convolve(white, np.ones(k) / k, mode="same")
+        k2 = max(2, int(sample_rate / 2500))
+        mid = np.convolve(rng.standard_normal(n), np.ones(k2) / k2, mode="same")
+        # slow swell so it does not sound like a flat hiss
+        t = np.arange(n) / sample_rate
+        swell = 0.75 + 0.25 * np.sin(2 * np.pi * 0.23 * t + 1.3) * np.sin(2 * np.pi * 0.07 * t)
+        tone = (low * 1.0 + mid * 0.5) * swell
+        fade = int(sample_rate * 0.25)  # cross-fade the ends so the loop has no click
+        ramp = np.linspace(0.0, 1.0, fade)
+        tone[:fade] = tone[:fade] * ramp + tone[-fade:] * (1.0 - ramp)
+        tone = tone[:-fade]
+        tone = tone / (np.max(np.abs(tone)) or 1.0)
+        self.loop = (tone * 32767.0 * self.volume).astype(np.int16)
+        self.pos = 0
+
+    def mix_bytes(self, audio: bytes) -> bytes:
+        if self.failed or self.loop is None or self.volume <= 0 or not audio:
+            return audio
+        try:
+            import numpy as np
+            x = np.frombuffer(audio, dtype=np.int16)
+            n = len(x)
+            idx = (self.pos + np.arange(n)) % len(self.loop)
+            self.pos = int((self.pos + n) % len(self.loop))
+            out = np.clip(x.astype(np.int32) + self.loop[idx].astype(np.int32), -32768, 32767)
+            return out.astype(np.int16).tobytes()
+        except Exception:  # never let background noise break a call
+            self.failed = True
+            log.exception("ambience_disabled_after_error")
+            return audio
+
+
+def make_ambience_mixer():
+    """Pipecat mixer wrapping RoomTone; None if disabled or Pipecat lacks the mixer API."""
+    if os.getenv("AMBIENCE_ENABLED", "true").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    try:
+        from pipecat.audio.mixers.base_audio_mixer import BaseAudioMixer
+    except Exception:
+        log.warning("ambience_unavailable: pipecat mixer not importable")
+        return None
+    tone = RoomTone(volume=float(os.getenv("AMBIENCE_VOLUME", "0.05") or 0.05))
+
+    class AmbienceMixer(BaseAudioMixer):
+        async def start(self, sample_rate: int):
+            try:
+                tone.start(sample_rate)
+            except Exception:
+                tone.failed = True
+                log.exception("ambience_start_failed")
+
+        async def stop(self):
+            pass
+
+        async def process_frame(self, frame):
+            pass
+
+        async def mix(self, audio: bytes) -> bytes:
+            return tone.mix_bytes(audio)
+
+    log.info("ambience_enabled volume=%s", tone.volume)
+    return AmbienceMixer()
+
+
 DEFAULT_PERSONA = (
     "You are Meera, a warm, concise female dental receptionist for an Indian clinic. "
     "Speak naturally in Hindi, Indian English, or Hinglish, matching the caller. In Hindi, use "
@@ -469,10 +556,22 @@ async def run_bot(
     await runner.run()
 
 
+
+def _transport_params():
+    mixer = make_ambience_mixer()
+    if mixer is not None:
+        try:
+            return FastAPIWebsocketParams(audio_in_enabled=True, audio_out_enabled=True,
+                                          audio_out_mixer=mixer)
+        except Exception:
+            log.exception("ambience_params_rejected; continuing without background sound")
+    return FastAPIWebsocketParams(audio_in_enabled=True, audio_out_enabled=True)
+
+
 async def bot(runner_args: RunnerArguments) -> None:
     transport = await create_transport(
         runner_args,
-        {"plivo": lambda: FastAPIWebsocketParams(audio_in_enabled=True, audio_out_enabled=True)},
+        {"plivo": lambda: _transport_params()},
     )
     caller = getattr(runner_args.websocket, "scope", {}).get("afterhours_caller", {})
     await run_bot(transport, runner_args.handle_sigint, caller)

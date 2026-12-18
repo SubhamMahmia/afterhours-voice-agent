@@ -322,6 +322,33 @@ def _prompt_tests():
     print("prompt tests passed")
 
 
+def _ambience_tests():
+    import numpy as np
+    tone = bot.RoomTone(volume=0.05)
+    tone.start(8000)
+    silent = bytes(320)  # 20 ms of silence at 8 kHz
+    out = tone.mix_bytes(silent)
+    assert len(out) == len(silent) and out != silent
+    a = np.frombuffer(out, dtype=np.int16)
+    assert 0 < np.abs(a).max() < 3000, np.abs(a).max()   # soft, not loud
+    speech = (np.sin(np.arange(160) / 3) * 12000).astype(np.int16).tobytes()
+    mixed = np.frombuffer(tone.mix_bytes(speech), dtype=np.int16)
+    assert np.abs(mixed.astype(int) - np.frombuffer(speech, dtype=np.int16)).max() < 3000
+    for _ in range(2000):  # long call: loops without error or growth
+        tone.mix_bytes(silent)
+    assert not tone.failed
+    bad = bot.RoomTone(); bad.start(8000); bad.loop = None
+    assert bad.mix_bytes(speech) == speech          # unstarted -> audio unchanged
+    odd = bot.RoomTone(); odd.start(8000)
+    assert odd.mix_bytes(b"\x01") == b"\x01" or odd.failed   # bad input never raises
+    assert bot.make_ambience_mixer is not None
+    os.environ["AMBIENCE_ENABLED"] = "false"
+    assert bot.make_ambience_mixer() is None
+    del os.environ["AMBIENCE_ENABLED"]
+    print("ambience tests passed")
+
+
 if __name__ == "__main__":
     _slot_tests()
     _prompt_tests()
+    _ambience_tests()
