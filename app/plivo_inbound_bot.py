@@ -319,7 +319,7 @@ async def run_bot(
     )
     tts_settings = dict(
         model=os.getenv("PLIVO_TTS_MODEL", "koyal-v1"),
-        voice=os.getenv("PLIVO_TTS_VOICE", "6uWzc4xFj31t4jNJUaED"),
+        voice=os.getenv("PLIVO_TTS_VOICE", "Hiqcy02wuf8a4sCMcdNO"),
     )
     tts_language = os.getenv("PLIVO_TTS_LANGUAGE", "auto").strip()
     if tts_language and tts_language.lower() != "auto":
