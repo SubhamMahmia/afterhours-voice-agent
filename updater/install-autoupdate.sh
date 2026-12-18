@@ -29,6 +29,10 @@ BRANCH=${BRANCH:-main}
 FILES="plivo_inbound_server.py plivo_inbound_bot.py date_normalization.py call_limits.py"
 REPO_DIR="$UPD/repo"; STATE="$UPD/deployed_commit"; FAILED="$UPD/failed_commit"
 export GIT_SSH_COMMAND="ssh -i $UPD/deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=$UPD/known_hosts -o StrictHostKeyChecking=yes"
+# Test with the SAME Python environment the live agent runs in (it already has every package the
+# app needs, e.g. numpy via Pipecat), never the bare system python3, which has none of that.
+TEST_PY="$APP/.venv/bin/python3"
+[ -x "$TEST_PY" ] || TEST_PY=python3
 log(){ logger -t afterhours-update "$*" 2>/dev/null || true; echo "$(date -u +%FT%TZ) $*"; }
 active_calls(){ if [ -n "${CALLS_CMD:-}" ]; then eval "$CALLS_CMD"; else ss -Htn state established '( sport = :7860 )' 2>/dev/null | wc -l; fi; }
 restart_service(){ if [ -n "${RESTART_CMD:-}" ]; then eval "$RESTART_CMD"; else systemctl restart afterhours; fi; }
@@ -49,8 +53,8 @@ git checkout -q --force "$NEW" || { log "checkout failed"; exit 0; }
 for f in $FILES; do [ -f "app/$f" ] || { log "REFUSED $NEW: app/$f missing"; echo "$NEW" > "$FAILED"; exit 0; }; done
 
 T=$(mktemp -d); cp app/*.py "$T"/
-( cd "$T" && for f in $FILES; do python3 -c "import ast,sys; ast.parse(open('$f').read())" || exit 1; done
-  for t in test_*.py; do [ -f "$t" ] && { python3 "$t" >/dev/null 2>&1 || { echo "FAILED $t"; exit 1; }; }; done ) > "$T/result.txt" 2>&1
+( cd "$T" && for f in $FILES; do "$TEST_PY" -c "import ast,sys; ast.parse(open('$f').read())" || exit 1; done
+  for t in test_*.py; do [ -f "$t" ] && { "$TEST_PY" "$t" >/dev/null 2>&1 || { echo "FAILED $t"; exit 1; }; }; done ) > "$T/result.txt" 2>&1
 if [ $? -ne 0 ]; then log "REFUSED $NEW: checks failed ($(tr '\n' ' ' < "$T/result.txt"))"; echo "$NEW" > "$FAILED"; rm -rf "$T"; exit 0; fi
 rm -rf "$T"
 
@@ -70,6 +74,7 @@ else
   for f in $FILES; do [ -f "$B/$f" ] && cp -p "$B/$f" "$APP/$f"; done
   restart_service; echo "$NEW" > "$FAILED"; log "ROLLED BACK: $NEW failed its health check; previous version restored"
 fi
+
 AUTOUPDATE_EOF
 $S chmod 700 $UPD/auto-update.sh
 
