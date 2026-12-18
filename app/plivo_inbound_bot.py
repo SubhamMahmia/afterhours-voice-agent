@@ -170,7 +170,12 @@ def build_instruction(persona: str) -> str:
         "callback. If it lists one, read back its date and time. For reschedule, ask the new "
         "time, check availability, confirm the full new date aloud, then reschedule with that "
         "booking_id. For cancel, confirm aloud first, then cancel. If several bookings are "
-        "listed, ask which one. Never diagnose or promise treatment."
+        "listed, ask which one. Never diagnose or promise treatment. "
+        "SPEAKING STYLE: sound like a real receptionist on the phone: short, relaxed sentences, "
+        "natural acknowledgements such as 'sure' or 'ji', no lists, symbols or markdown, and say "
+        "times and dates the way people speak. PRONUNCIATION: whenever you say the clinic name "
+        "Saroj, write it as सरोज (Devanagari) even inside an English "
+        "sentence, so the voice says it correctly; write every other word in the caller's language."
     )
     return f"{(persona or DEFAULT_PERSONA).strip()} {fixed}"
 
@@ -232,7 +237,7 @@ async def run_bot(
     tts_language = os.getenv("PLIVO_TTS_LANGUAGE", "auto").strip()
     if tts_language and tts_language.lower() != "auto":
         tts_settings["language"] = tts_language  # otherwise Plivo picks the language per sentence
-    tts_pace = os.getenv("PLIVO_TTS_PACE", "").strip()
+    tts_pace = os.getenv("PLIVO_TTS_PACE", "1.08").strip()
     tts_kwargs = dict(
         auth_id=auth_id,
         auth_token=auth_token,
