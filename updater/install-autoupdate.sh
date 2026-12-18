@@ -10,7 +10,12 @@ command -v flock >/dev/null || { echo "flock missing; stop and tell Claude"; exi
 $S mkdir -p $UPD && $S chmod 700 $UPD
 
 # read-only deploy key (the server can only READ the repo)
-if [ ! -f $UPD/deploy_key ]; then $S ssh-keygen -q -t ed25519 -N "" -C "afterhours-server-readonly" -f $UPD/deploy_key; fi
+# NOTE: $UPD is root-owned and chmod 700, so this existence check must go through sudo too --
+# otherwise the plain ssh user can never see the key is already there, ssh-keygen (run as root)
+# hits an interactive "Overwrite (y/n)?" prompt with no stdin left to answer it, and the whole
+# script dies right there -- silently skipping everything after it, including the auto-update.sh
+# rewrite below, on every re-run.
+if ! $S test -f $UPD/deploy_key; then $S ssh-keygen -q -t ed25519 -N "" -C "afterhours-server-readonly" -f $UPD/deploy_key; fi
 
 # pin GitHub's SSH host key and verify its published fingerprint
 $S sh -c 'echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > /opt/afterhours-updater/known_hosts'
