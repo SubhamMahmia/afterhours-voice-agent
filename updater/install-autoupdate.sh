@@ -99,6 +99,11 @@ AccuracySec=10s
 [Install]
 WantedBy=timers.target
 TMR_EOF
+# A (re)install means the updater script may have just been fixed, so give the next
+# cycle a clean shot at whatever commit is current, instead of skipping it forever
+# because it's still recorded as a known failure from before this install.
+$S rm -f $UPD/failed_commit
+
 $S systemctl daemon-reload
 $S systemctl enable --now afterhours-autoupdate.timer >/dev/null
 
