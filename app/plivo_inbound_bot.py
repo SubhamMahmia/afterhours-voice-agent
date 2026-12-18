@@ -208,7 +208,10 @@ class RoomTone:
 
 def make_ambience_mixer():
     """Pipecat mixer wrapping RoomTone; None if disabled or Pipecat lacks the mixer API."""
-    if os.getenv("AMBIENCE_ENABLED", "true").strip().lower() in ("0", "false", "no", "off"):
+    # Default OFF: this is synthetic (filtered noise + a slow swell), not a real recording, and
+    # callers described it as an airy/buzzer-like sound rather than a real office. Re-enable only
+    # once we're mixing in an actual office ambience recording instead of generated noise.
+    if os.getenv("AMBIENCE_ENABLED", "false").strip().lower() in ("0", "false", "no", "off"):
         return None
     try:
         from pipecat.audio.mixers.base_audio_mixer import BaseAudioMixer
@@ -351,7 +354,9 @@ async def run_bot(
     tts_language = os.getenv("PLIVO_TTS_LANGUAGE", "auto").strip()
     if tts_language and tts_language.lower() != "auto":
         tts_settings["language"] = tts_language  # otherwise Plivo picks the language per sentence
-    tts_pace = os.getenv("PLIVO_TTS_PACE", "1.08").strip()
+    # Natural pace by default. 1.08 (8% faster than normal) was making the voice sound rushed
+    # and mechanical rather than like a person on the phone.
+    tts_pace = os.getenv("PLIVO_TTS_PACE", "1.0").strip()
     tts_kwargs = dict(
         auth_id=auth_id,
         auth_token=auth_token,
