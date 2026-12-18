@@ -1,0 +1,327 @@
+"""Run: python test_server_bot_stubbed.py
+
+Tests the server's caller policy/answer flow and the bot's backend tool with
+stand-ins for fastapi, pipecat and httpx, so it needs no installs and makes no network calls.
+"""
+import asyncio
+import importlib
+import json
+import os
+import sys
+import types
+from unittest.mock import AsyncMock, MagicMock
+
+# ---------------------------------------------------------------- stand-ins
+def module(name, **attrs):
+    mod = types.ModuleType(name)
+    mod.__dict__.update(attrs)
+    sys.modules[name] = mod
+    return mod
+
+
+class HTTPException(Exception):
+    def __init__(self, status_code, detail=""):
+        self.status_code, self.detail = status_code, detail
+
+
+class Response:
+    def __init__(self, content="", media_type=""):
+        self.content, self.media_type = content, media_type
+
+
+class FastAPI:
+    def __init__(self, **kw): pass
+    def get(self, *a, **k): return lambda fn: fn
+    def api_route(self, *a, **k): return lambda fn: fn
+    def websocket(self, *a, **k): return lambda fn: fn
+
+
+module("uvicorn")
+module("dotenv", load_dotenv=lambda *a, **k: None)
+module("fastapi", FastAPI=FastAPI, HTTPException=HTTPException, Request=object,
+       WebSocket=object, WebSocketDisconnect=Exception)
+module("starlette"); module("starlette.responses", Response=Response)
+
+# ---------------------------------------------------------------- server tests
+os.environ.update({"VOICE_CALLS_ENABLED": "true", "PLIVO_VALIDATE_SIGNATURE": "false",
+                   "PUBLIC_BASE_URL": "https://example.test"})
+for key in ("ALLOWED_TEST_CALLER", "ALLOWED_CALLERS", "NUMBER_CLIENT_MAP", "DEFAULT_CLIENT_ID",
+            "MAX_CONCURRENT_CALLS", "MAX_CALLS_PER_CALLER_HOUR", "MAX_CALLS_PER_DAY"):
+    os.environ.pop(key, None)
+server = importlib.import_module("plivo_inbound_server")
+
+
+class FakeRequest:
+    def __init__(self, frm, to="918031278797", uuid="u1"):
+        self.method = "POST"
+        self._body = f"From={frm}&To={to}&CallUUID={uuid}&Direction=inbound".encode()
+        self.query_params, self.headers = {}, {"host": "example.test"}
+        self.url = "https://example.test/"
+    async def body(self): return self._body
+
+
+def answer(frm, **kw):
+    server.limiter = server.CallLimiter()
+    return asyncio.run(server.answer(FakeRequest(frm, **kw)))
+
+
+# 1. any caller is accepted when no allowlist is set, and routed to client 'saroj-dental'
+res = answer("919876543210")
+assert "<Stream" in res.content and "client_id=saroj-dental" in res.content, res.content
+assert "from=919876543210" in res.content
+
+# 2. an allowlist still restricts callers, with a spoken message rather than a bare 403
+os.environ["ALLOWED_TEST_CALLER"] = "+919830333246"
+assert "<Stream" in answer("+919830333246").content
+res = answer("919876543210")
+assert "<Speak>" in res.content and "<Hangup/>" in res.content and "<Stream" not in res.content
+os.environ.pop("ALLOWED_TEST_CALLER")
+
+# 3. routing by dialed number; unknown numbers are rejected politely
+os.environ["NUMBER_CLIENT_MAP"] = json.dumps({"+918031278797": "saroj-dental"})
+assert "client_id=saroj-dental" in answer("919876543210", to="918031278797").content
+res = answer("919876543210", to="919999999999")
+assert "not in service" in res.content and "<Stream" not in res.content
+os.environ.pop("NUMBER_CLIENT_MAP")
+
+# 4. limits: the 3rd simultaneous call is told the lines are busy
+os.environ["MAX_CONCURRENT_CALLS"] = "2"
+server.limiter = server.CallLimiter()
+for n in (1, 2):
+    r = asyncio.run(server.answer(FakeRequest(f"9198000000{n:02d}", uuid=f"c{n}")))
+    assert "<Stream" in r.content
+r = asyncio.run(server.answer(FakeRequest("919800000003", uuid="c3")))
+assert "busy" in r.content and "<Stream" not in r.content
+os.environ.pop("MAX_CONCURRENT_CALLS")
+
+# 5. kill switch and signature gate still work
+os.environ["VOICE_CALLS_ENABLED"] = "false"
+try:
+    asyncio.run(server.answer(FakeRequest("919876543210"))); raise AssertionError("should be 503")
+except HTTPException as exc:
+    assert exc.status_code == 503
+os.environ["VOICE_CALLS_ENABLED"] = "true"
+os.environ["PLIVO_VALIDATE_SIGNATURE"] = "true"
+try:
+    asyncio.run(server.answer(FakeRequest("919876543210"))); raise AssertionError("should be 403")
+except HTTPException as exc:
+    assert exc.status_code == 403
+os.environ["PLIVO_VALIDATE_SIGNATURE"] = "false"
+print("server tests passed")
+
+# ---------------------------------------------------------------- bot tests
+class FunctionSchema:
+    def __init__(self, **kw): self.__dict__.update(kw)
+
+class Anything:
+    def __init__(self, *a, **k): pass
+    Settings = staticmethod(lambda **k: k)
+
+captured = {}
+class FakeRunner:
+    def __init__(self, **k):
+        self.add_workers, self.run, self.cancel = AsyncMock(), AsyncMock(), AsyncMock()
+
+class FakeTransport(MagicMock):
+    def event_handler(self, name): return lambda fn: fn
+
+class FakeClient:
+    def __init__(self, **k): pass
+    async def __aenter__(self): return self
+    async def __aexit__(self, *a): return False
+    async def post(self, url, json=None, headers=None):
+        captured["body"], captured["headers"] = json, headers
+        resp = MagicMock(); resp.raise_for_status = lambda: None
+        resp.json = lambda: {"ok": True, "operation": json["operation"]}
+        return resp
+
+module("httpx", AsyncClient=FakeClient, HTTPError=Exception)
+for name, attrs in {
+    "pipecat": {}, "pipecat.audio": {}, "pipecat.audio.vad": {},
+    "pipecat.audio.vad.silero": {"SileroVADAnalyzer": Anything},
+    "pipecat.frames": {}, "pipecat.frames.frames": {"LLMRunFrame": Anything},
+    "pipecat.adapters": {}, "pipecat.adapters.llm": {}, "pipecat.adapters.llm.schemas": {},
+    "pipecat.adapters.llm.schemas.function_schema": {"FunctionSchema": FunctionSchema},
+    "pipecat.pipeline": {}, "pipecat.pipeline.pipeline": {"Pipeline": Anything},
+    "pipecat.pipeline.worker": {"PipelineParams": Anything, "PipelineWorker": Anything},
+    "pipecat.processors": {}, "pipecat.processors.aggregators": {},
+    "pipecat.processors.aggregators.llm_context": {"LLMContext": Anything},
+    "pipecat.processors.aggregators.llm_response_universal": {
+        "LLMContextAggregatorPair": lambda *a, **k: (MagicMock(), MagicMock()),
+        "LLMUserAggregatorParams": Anything},
+    "pipecat.runner": {}, "pipecat.runner.types": {"RunnerArguments": object},
+    "pipecat.runner.utils": {"create_transport": AsyncMock()},
+    "pipecat.services": {}, "pipecat.services.plivo": {}, "pipecat.services.plivo.tts": {"PlivoTTSService": Anything},
+    "pipecat.services.sarvam": {}, "pipecat.services.sarvam.llm": {"SarvamLLMService": Anything},
+    "pipecat.services.sarvam.stt": {"SarvamRealtimeSTTService": Anything},
+    "pipecat.transports": {}, "pipecat.transports.base_transport": {"BaseTransport": object},
+    "pipecat.transports.websocket": {}, "pipecat.transports.websocket.fastapi": {"FastAPIWebsocketParams": Anything},
+    "pipecat.workers": {}, "pipecat.workers.runner": {"WorkerRunner": FakeRunner},
+}.items():
+    module(name, **attrs)
+
+os.environ.update({"SARVAM_API_KEY": "x", "PLIVO_AUTH_ID": "x", "PLIVO_AUTH_TOKEN": "x",
+                   "N8N_DENTAL_WEBHOOK_URL": "https://n8n.example/hook", "N8N_DENTAL_WEBHOOK_TOKEN": "t",
+                   "N8N_WRITES_ENABLED": "true"})
+bot = importlib.import_module("plivo_inbound_bot")
+CALLER = {"client_id": "saroj-dental", "from": "+919876543210", "to": "+918031278797", "call_uuid": "u1"}
+# capture the backend tool handler with a recording FunctionSchema
+recorded = {}
+class Recording(FunctionSchema):
+    def __init__(self, **kw):
+        super().__init__(**kw); recorded["tool"] = self
+bot.FunctionSchema = Recording
+asyncio.run(bot.run_bot(FakeTransport(), False, CALLER))
+handler = recorded["tool"].handler
+
+
+def call(operation, payload):
+    captured.clear()
+    params = MagicMock(); params.arguments = {"operation": operation, "payload": payload}
+    params.result_callback = AsyncMock()
+    asyncio.run(handler(params))
+    return params.result_callback.call_args.args[0]
+
+
+# availability now carries the date, and uses the client_id of the dialed number
+out = call("availability", {"date": "2026-12-19"})
+assert out["ok"] and captured["body"] == {"client_id": "saroj-dental", "operation": "availability", "date": "2026-12-19"}, captured
+out = call("availability", {"date": "19 dec"})
+assert captured["body"]["date"] != "" and out["ok"]
+out = call("availability", {"date": "blah"})
+assert out["error"] == "date_clarification_required"
+
+# booking: needs confirmation; consent + phone default from caller ID are forwarded
+out = call("book", {"slot": "2026-12-19T11:00:00+05:30", "patient_alias": "Asha"})
+assert out["error"] == "Explicit confirmation required"
+out = call("book", {"slot": "2026-12-19T11:00:00+05:30", "patient_alias": "Asha", "confirmed": True,
+                    "whatsapp_consent": True, "reported_concern": "toothache"})
+b = captured["body"]
+assert out["ok"] and b["phone"] == "+919876543210" and b["whatsapp_consent"] is True
+assert b["reported_concern"] == "toothache" and b["client_id"] == "saroj-dental"
+
+# privacy: lookups/cancels only for the caller's own number
+out = call("find", {"phone": "+919111111111"})
+assert out["error"] == "own_number_only" and "body" not in captured
+out = call("cancel", {"booking_id": "B1", "confirmed": True, "phone": "09876543210"})   # same last 10 digits
+assert out["ok"] and captured["body"]["phone"] == "+919876543210"
+out = call("find", {})
+assert out["ok"] and captured["body"]["phone"] == "+919876543210"
+
+# writes stay behind N8N_WRITES_ENABLED; reads do not
+os.environ["N8N_WRITES_ENABLED"] = "false"
+assert call("book", {"confirmed": True})["error"].startswith("Backend writes disabled")
+assert call("find", {})["error"].startswith("Backend writes disabled")
+assert call("knowledge", {})["ok"] is True
+assert call("nonsense", {})["error"].startswith("Invalid operation")
+os.environ["N8N_WRITES_ENABLED"] = "true"
+
+# a withheld caller ID cannot manage bookings
+CALLER2 = dict(CALLER, **{"from": ""})
+asyncio.run(bot.run_bot(FakeTransport(), False, CALLER2))
+handler = recorded["tool"].handler
+assert call("cancel", {"booking_id": "B1", "confirmed": True})["error"] == "own_number_only"
+print("bot tests passed")
+
+# call_id / event_id come from the call itself, not from the model
+os.environ["N8N_WRITES_ENABLED"] = "true"
+asyncio.run(bot.run_bot(FakeTransport(), False, CALLER))
+handler = recorded["tool"].handler
+call("summary", {"summary": "Booked a checkup", "call_id": "model-made-this"})
+assert captured["body"]["call_id"] == CALLER["call_uuid"], captured["body"]
+call("callback", {"confirmed": True, "event_id": "model-made-this"})
+assert captured["body"]["event_id"] == CALLER["call_uuid"] + "-callback", captured["body"]
+
+# clinic lookup by dialed number through n8n, cached, with fallback when n8n is down
+lookups = []
+class ResolverClient(FakeClient):
+    fail = False
+    async def post(self, url, json=None, headers=None):
+        lookups.append(json["To"])
+        if ResolverClient.fail: raise RuntimeError("n8n down")
+        resp = MagicMock(); resp.raise_for_status = lambda: None
+        known = {"+918031278797": {"ok": True, "client_id": "saroj-dental"}}
+        resp.json = lambda: known.get(json["To"], {"ok": False, "error": "unknown_called_number"})
+        return resp
+sys.modules["httpx"].AsyncClient = ResolverClient
+os.environ.update({"N8N_RESOLVE_URL": "https://n8n.test/webhook/dental-resolve-clinic",
+                   "N8N_DENTAL_WEBHOOK_TOKEN": "t"})
+assert asyncio.run(server._resolve_client("+918031278797")) == "saroj-dental"
+assert asyncio.run(server._resolve_client("+918031278797")) == "saroj-dental"
+assert lookups == ["+918031278797"], lookups          # second call served from cache
+assert asyncio.run(server._resolve_client("+910000000000")) is None
+ResolverClient.fail = True
+server._CLINIC_CACHE.clear()
+assert asyncio.run(server._resolve_client("+918031278797")) is None   # down and nothing cached
+print("routing tests passed")
+
+# phone numbers from Plivo arrive without '+': the backend must still get E.164, tied to the caller
+sys.modules["httpx"].AsyncClient = FakeClient
+os.environ["N8N_WRITES_ENABLED"] = "true"
+CALLER3 = dict(CALLER, **{"from": "919876543210"})
+asyncio.run(bot.run_bot(FakeTransport(), False, CALLER3))
+handler = recorded["tool"].handler
+call("book", {"confirmed": True, "slot": "2026-12-19T16:00:00+05:30", "phone": "+911111111111"})
+assert captured["body"]["phone"] == "+919876543210", captured["body"]
+call("find", {})
+assert captured["body"]["phone"] == "+919876543210", captured["body"]
+assert bot._e164("09876543210") == "+919876543210" and bot._e164("12") == ""
+print("phone tests passed")
+
+
+def _slot_tests():
+    import importlib
+    bot = importlib.import_module("plivo_inbound_bot")
+    f = bot._complete_slot
+    assert f({"date": "2026-12-19", "time": "16:00"}, "book")["slot"] == "2026-12-19T16:00:00+05:30"
+    assert f({"date": "2026-12-19", "slot_time": "4:30 pm"}, "book")["slot"] == "2026-12-19T16:30:00+05:30"
+    assert f({"date": "2026-12-19", "slot": "16:00"}, "book")["slot"] == "2026-12-19T16:00:00+05:30"
+    assert f({"date": "2026-12-19", "new_slot": "5 pm"}, "reschedule")["new_slot"] == "2026-12-19T17:00:00+05:30"
+    good = {"slot": "2026-12-19T16:00:00+05:30", "date": "2026-12-19"}
+    assert f(good, "book") == good
+    assert "slot" not in f({"date": "2026-12-19"}, "book")
+    assert f({"date": "2026-12-19", "time": "9 am"}, "find") == {"date": "2026-12-19", "time": "9 am"}
+    print("slot tests passed")
+
+
+def _prompt_tests():
+    import asyncio, importlib
+    bot = importlib.import_module("plivo_inbound_bot")
+    custom = bot.build_instruction("You are Rhea, calm and formal.")
+    assert custom.startswith("You are Rhea, calm and formal.") and "BOOKING FLOW" in custom and "Calendar:" in custom
+    default = bot.build_instruction("")
+    assert "Meera" in default and "BOOKING FLOW" in default
+
+    class Resp:
+        def __init__(self, d): self.d = d
+        def json(self): return self.d
+
+    def fake(d, boom=False):
+        class C:
+            def __init__(self, **k): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+            async def post(self, *a, **k):
+                if boom: raise RuntimeError("down")
+                return Resp(d)
+        return C
+
+    os.environ["N8N_DENTAL_WEBHOOK_URL"] = "https://x/y"; os.environ["N8N_DENTAL_WEBHOOK_TOKEN"] = "t\r"
+    orig = bot.httpx.AsyncClient
+    try:
+        bot.httpx.AsyncClient = fake({"ok": True, "agent_prompt": " Be brief. "})
+        assert asyncio.run(bot.fetch_agent_prompt("saroj-dental")) == "Be brief."
+        bot.httpx.AsyncClient = fake({"ok": True, "agent_prompt": ""})
+        assert asyncio.run(bot.fetch_agent_prompt("saroj-dental")) == ""
+        bot.httpx.AsyncClient = fake({"ok": False, "error": "clinic_unavailable"})
+        assert asyncio.run(bot.fetch_agent_prompt("nope")) == ""
+        bot.httpx.AsyncClient = fake({}, boom=True)
+        assert asyncio.run(bot.fetch_agent_prompt("saroj-dental")) == ""
+    finally:
+        bot.httpx.AsyncClient = orig
+    print("prompt tests passed")
+
+
+if __name__ == "__main__":
+    _slot_tests()
+    _prompt_tests()

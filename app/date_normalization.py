@@ -1,0 +1,153 @@
+"""Deterministic Indian-local date normalization for the dental tool boundary.
+
+Accepts ISO dates, day-first numeric dates (19/12/2026), spoken English and
+Hinglish ("19 dec", "december 19th", "kal", "next friday", "शनिवार") and returns
+(YYYY-MM-DD, None) or (None, caller-safe clarification text).
+"""
+
+from __future__ import annotations
+
+import re
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+try:
+    IST = ZoneInfo("Asia/Kolkata")
+except ZoneInfoNotFoundError:  # Windows dev machines without the optional tzdata wheel.
+    from datetime import timezone
+    IST = timezone(timedelta(hours=5, minutes=30), name="Asia/Kolkata")
+
+_MONTH_NAMES = (
+    "january", "february", "march", "april", "may", "june", "july",
+    "august", "september", "october", "november", "december",
+)
+MONTHS: dict[str, int] = {name: number for number, name in enumerate(_MONTH_NAMES, 1)}
+MONTHS.update({name[:3]: number for number, name in enumerate(_MONTH_NAMES, 1)})
+MONTHS["sept"] = 9
+MONTHS.update({
+    "जनवरी": 1, "फरवरी": 2, "फ़रवरी": 2, "मार्च": 3, "अप्रैल": 4, "मई": 5, "जून": 6,
+    "जुलाई": 7, "अगस्त": 8, "सितंबर": 9, "सितम्बर": 9, "अक्टूबर": 10, "अक्तूबर": 10,
+    "नवंबर": 11, "नवम्बर": 11, "दिसंबर": 12, "दिसम्बर": 12,
+})
+
+_WEEKDAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+WEEKDAYS: dict[str, int] = {}
+for _i, _name in enumerate(_WEEKDAY_NAMES):
+    WEEKDAYS[_name.lower()] = _i
+    WEEKDAYS[_name.lower()[:3]] = _i
+WEEKDAYS.update({
+    "somvar": 0, "somwar": 0, "mangalvar": 1, "mangalwar": 1, "budhvar": 2, "budhwar": 2,
+    "guruvar": 3, "guruwar": 3, "veervar": 3, "shukravar": 4, "shukrawar": 4,
+    "shanivar": 5, "shaniwar": 5, "ravivar": 6, "raviwar": 6, "itwar": 6,
+    "सोमवार": 0, "मंगलवार": 1, "बुधवार": 2, "गुरुवार": 3, "बृहस्पतिवार": 3,
+    "शुक्रवार": 4, "शनिवार": 5, "रविवार": 6,
+})
+_WEEKDAY_ALT = "|".join(sorted((re.escape(k) for k in WEEKDAYS), key=len, reverse=True))
+_WEEKDAY_RE = re.compile(rf"(?:(this|next|coming|agle|अगले)\s+)?({_WEEKDAY_ALT})")
+
+_INVALID = "That date is not valid. Please tell me another date."
+_PASSED = "That date has passed. Which future date should I use?"
+_NEED_MONTH = "Please tell me the date with the month."
+
+
+def now_ist() -> datetime:
+    return datetime.now(IST)
+
+
+def _clean(value: str) -> str:
+    return re.sub(r"\s+", " ", value.strip().lower())
+
+
+def _year_from(text: str) -> int:
+    year = int(text)
+    return 2000 + year if year < 100 else year
+
+
+def _build(day: int, month: int, year: int, *, explicit_year: bool, roll_year: bool,
+           today: date) -> tuple[date | None, str | None]:
+    """Build a date; a past date with no stated year rolls into next year when allowed."""
+    try:
+        resolved = date(year, month, day)
+    except ValueError:
+        return None, _INVALID
+    if resolved < today:
+        if explicit_year or not roll_year:
+            return None, _PASSED
+        try:
+            resolved = date(year + 1, month, day)
+        except ValueError:
+            return None, _INVALID
+    return resolved, None
+
+
+def normalize_date(value: str, *, today: date | None = None,
+                   context_month: int | None = None,
+                   context_year: int | None = None) -> tuple[str | None, str | None]:
+    """Return (YYYY-MM-DD, error). Error is a caller-safe clarification reason."""
+    if not isinstance(value, str) or not value.strip():
+        return None, "Please tell me the appointment date."
+    today = today or now_ist().date()
+    text = _clean(value)
+    for filler in (" तारीख", " tareekh", " tarikh"):
+        text = text.replace(filler, "")
+    text = re.sub(r"\s+(ko|par|pe)$", "", text)
+    text = re.sub(r"(?<=\d)(st|nd|rd|th)\b", "", text)  # 19th -> 19 (never touches 'august')
+    text = _clean(re.sub(r"\b(the|of)\b|,", " ", text))
+
+    resolved: date | None
+    error: str | None = None
+
+    iso = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[t ].*)?", text)
+    if iso:
+        resolved, error = _build(int(iso.group(3)), int(iso.group(2)), int(iso.group(1)),
+                                 explicit_year=True, roll_year=False, today=today)
+    elif text in {"today", "aaj", "आज"}:
+        resolved = today
+    elif text in {"tomorrow", "kal", "कल"}:
+        resolved = today + timedelta(days=1)
+    elif text in {"day after tomorrow", "parson", "परसों"}:
+        resolved = today + timedelta(days=2)
+    elif _WEEKDAY_RE.fullmatch(text):
+        qualifier, name = _WEEKDAY_RE.fullmatch(text).groups()
+        target = WEEKDAYS[name]
+        delta = (target - today.weekday()) % 7
+        if delta == 0:
+            if qualifier in {"next", "agle", "अगले"}:
+                delta = 7
+            else:
+                return None, (f"Today is already {_WEEKDAY_NAMES[target]}. "
+                              "Do you mean today or next week? Please tell me the date.")
+        resolved = today + timedelta(days=delta)
+    else:
+        resolved = None
+        numeric_only = re.fullmatch(r"(\d{1,2})", text)
+        slashed = re.fullmatch(r"(\d{1,2})[/\-.](\d{1,2})(?:[/\-.](\d{2,4}))?", text)
+        day_month = re.fullmatch(r"(\d{1,2})\s+(\S+)(?:\s+(\d{4}))?", text)
+        month_day = re.fullmatch(r"(\S+)\s+(\d{1,2})(?:\s+(\d{4}))?", text)
+        if numeric_only:
+            month = context_month
+            if not month:
+                return None, _NEED_MONTH
+            resolved, error = _build(int(numeric_only.group(1)), month,
+                                     context_year or today.year,
+                                     explicit_year=False, roll_year=False, today=today)
+        elif slashed:
+            day, month, year_text = int(slashed.group(1)), int(slashed.group(2)), slashed.group(3)
+            resolved, error = _build(day, month, _year_from(year_text) if year_text else today.year,
+                                     explicit_year=bool(year_text), roll_year=True, today=today)
+        elif day_month and MONTHS.get(day_month.group(2)):
+            year_text = day_month.group(3)
+            resolved, error = _build(int(day_month.group(1)), MONTHS[day_month.group(2)],
+                                     int(year_text) if year_text else today.year,
+                                     explicit_year=bool(year_text), roll_year=True, today=today)
+        elif month_day and MONTHS.get(month_day.group(1)):
+            year_text = month_day.group(3)
+            resolved, error = _build(int(month_day.group(2)), MONTHS[month_day.group(1)],
+                                     int(year_text) if year_text else today.year,
+                                     explicit_year=bool(year_text), roll_year=True, today=today)
+        else:
+            return None, _NEED_MONTH
+
+    if error or resolved is None:
+        return None, error or _NEED_MONTH
+    return resolved.isoformat(), None

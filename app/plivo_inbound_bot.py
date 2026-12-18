@@ -1,0 +1,473 @@
+"""Sarvam STT + Sarvam LLM + Plivo Koyal/Meera on official Plivo transport."""
+
+import os
+import json
+import logging
+import re
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+import httpx
+
+from date_normalization import normalize_date, now_ist
+
+from dotenv import load_dotenv
+from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.frames.frames import LLMRunFrame
+from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMContextAggregatorPair,
+    LLMUserAggregatorParams,
+)
+from pipecat.runner.types import RunnerArguments
+from pipecat.runner.utils import create_transport
+from pipecat.services.plivo.tts import PlivoTTSService
+from pipecat.services.sarvam.llm import SarvamLLMService
+from pipecat.services.sarvam.stt import SarvamRealtimeSTTService
+from pipecat.transports.base_transport import BaseTransport
+from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+from pipecat.workers.runner import WorkerRunner
+
+load_dotenv(override=False)
+log = logging.getLogger("afterhours.voice")
+
+# knowledge/availability are read-only. Everything else needs N8N_WRITES_ENABLED=true.
+# book/reschedule/cancel/callback also need an explicit confirmed=true from the caller, and
+# find/reschedule/cancel are limited to bookings made from the caller's own number, so a
+# stranger who phones in cannot look up or cancel someone else's appointment.
+READ_OPERATIONS = {'knowledge', 'availability'}
+GATED_OPERATIONS = {'find', 'book', 'reschedule', 'cancel', 'callback', 'summary'}
+CONFIRMED_OPERATIONS = {'book', 'reschedule', 'cancel', 'callback'}
+OWN_NUMBER_ONLY = {'find', 'reschedule', 'cancel'}
+# Fields the model may send to the backend. 'date' is required by availability;
+# whatsapp_consent must only be true when the caller explicitly agreed to WhatsApp messages.
+FORWARDED_FIELDS = (
+    'phone', 'booking_id', 'patient_alias', 'reason', 'slot', 'new_slot', 'confirmed',
+    'call_id', 'summary', 'event_id', 'date', 'whatsapp_consent', 'reported_concern',
+    'action_reason',
+)
+
+_TIME_KEYS = ("time", "slot_time", "start_time", "appointment_time", "preferred_time", "datetime", "slot_start")
+
+
+def _parse_clock(text: str):
+    """'16:00', '4 pm', '4:30pm', '16:00:00+05:30' -> 'HH:MM' or None."""
+    t = str(text or "").strip().lower()
+    m = re.search(r"(\d{1,2})(?::(\d{2}))?(?::\d{2})?\s*(am|pm|a\.m\.|p\.m\.)?", t)
+    if not m:
+        return None
+    hour, minute, mer = int(m.group(1)), int(m.group(2) or 0), (m.group(3) or "").replace(".", "")
+    if mer == "pm" and hour < 12:
+        hour += 12
+    if mer == "am" and hour == 12:
+        hour = 0
+    if hour > 23 or minute > 59:
+        return None
+    return f"{hour:02d}:{minute:02d}"
+
+
+def _complete_slot(payload: dict, operation: str) -> dict:
+    """The model sometimes sends date + a loose time field instead of one ISO slot. Build the ISO slot."""
+    key = "new_slot" if operation == "reschedule" else "slot"
+    if operation not in ("book", "reschedule"):
+        return payload
+    current = str(payload.get(key) or "")
+    if re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}", current):
+        return payload
+    day = str(payload.get("date") or "")[:10]
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", day) and re.match(r"^\d{4}-\d{2}-\d{2}", current):
+        day = current[:10]
+    clock = _parse_clock(current) if current else None
+    if clock is None:
+        for k in _TIME_KEYS:
+            if payload.get(k):
+                clock = _parse_clock(payload[k])
+                if clock:
+                    break
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", day) and clock:
+        return {**payload, key: f"{day}T{clock}:00+05:30"}
+    return payload
+
+
+def _e164(number: str) -> str:
+    """Normalise an Indian or international number to +<digits>; '' when it cannot be a phone number."""
+    d = re.sub(r"\D", "", number or "")
+    if len(d) == 10:
+        return "+91" + d
+    if len(d) == 11 and d.startswith("0"):
+        return "+91" + d[1:]
+    return "+" + d if 8 <= len(d) <= 15 else ""
+
+
+def _same_number(first: str, second: str) -> bool:
+    """True when two phone numbers match on their last 10 digits."""
+    a, b = re.sub(r"\D", "", first or ""), re.sub(r"\D", "", second or "")
+    return bool(a and b and a[-10:] == b[-10:])
+
+
+def need(name: str) -> str:
+    value = os.getenv(name, "").strip()
+    if not value or value == "CHANGE_ME":
+        raise RuntimeError(f"Set {name} in .env before starting")
+    return value
+
+
+def calendar_hint() -> str:
+    """Spell out today's weekday and the next days, so the model never has to work out weekdays itself."""
+    today = now_ist().date()
+    days = []
+    for offset in range(0, 10):
+        d = today + timedelta(days=offset)
+        label = d.strftime('%A %d %B %Y')
+        days.append(f"{label} (today)" if offset == 0 else f"{label} (tomorrow)" if offset == 1 else label)
+    return "Calendar: " + "; ".join(days) + ". "
+
+DEFAULT_PERSONA = (
+    "You are Meera, a warm, concise female dental receptionist for an Indian clinic. "
+    "Speak naturally in Hindi, Indian English, or Hinglish, matching the caller. In Hindi, use "
+    "feminine first-person grammar such as 'मैं मदद करूँगी', 'मैं बता दूँगी', and 'मैं बुक कर दूँगी'. "
+    "Help with appointments, clinic hours, services, and basic non-diagnostic dental questions. "
+    "Never diagnose or promise treatment. Ask for one detail at a time. "
+    "Responses must be short spoken sentences. "
+)
+
+
+def build_instruction(persona: str) -> str:
+    """Editable persona (from the clinic's agent_prompt) + fixed rules the clinic cannot switch off."""
+    fixed = (
+        f"The authoritative current date/time is {now_ist().isoformat()} in Asia/Kolkata. "
+        f"{calendar_hint()}"
+        "When the caller names a weekday, use the nearest upcoming one from the calendar "
+        "(a weekday that is tomorrow means tomorrow); say 'next week' only if the caller does. "
+        "Before booking, say the full date aloud (weekday, day and month) and wait for a yes. "
+        "Start every call in English and keep speaking English (Indian English) unless the "
+        "caller speaks Hindi or Hinglish; then match them and stay in that language, also when "
+        "something goes wrong. If booking or a WhatsApp message is unavailable, say so in one "
+        "short sentence in the caller's language and offer a callback from the clinic. "
+        "Resolve relative and spoken dates to future ISO dates before using availability; "
+        "never invent a year or send raw natural-language dates to the backend. "
+        "At the start of a call use the knowledge operation to learn the clinic's name, "
+        "hours, services and prices, and never invent any of them. "
+        "Book, reschedule, cancel or arrange a callback only after the caller clearly "
+        "confirms; never assume consent. Offer WhatsApp confirmation messages only if the "
+        "caller agrees, and set whatsapp_consent=true only then. You can look up or change "
+        "bookings only for the number the caller is phoning from. "
+        "BOOKING FLOW: ask the preferred day and time and the caller's name, call availability for "
+        "that date and offer only times it returns. If it says the clinic is closed that day or fully "
+        "booked, tell the caller plainly (for example 'We are closed on Sundays') and offer the "
+        "next_open_dates; never say 'no slot available' for a closed day. Say the full date and time "
+        "aloud and wait for a yes. Then ask if they want a WhatsApp confirmation. Then book with "
+        "confirmed=true, patient_alias set to their name, reason, whatsapp_consent=true only if they "
+        "said yes, and the slot exactly as returned. If the result is slot_unavailable, say that "
+        "time was just taken and offer the alternative_slots it returns, or ask for another day; "
+        "never book a time availability did not list. Only say the booking is confirmed after the "
+        "booking result says ok. About WhatsApp, say the message 'will be sent'; never say it was "
+        "sent or delivered. "
+        "RESCHEDULE OR CANCEL: first say you will find their booking and call find (no booking "
+        "id). If it lists no booking, say you cannot find one from this number and offer a "
+        "callback. If it lists one, read back its date and time. For reschedule, ask the new "
+        "time, check availability, confirm the full new date aloud, then reschedule with that "
+        "booking_id. For cancel, confirm aloud first, then cancel. If several bookings are "
+        "listed, ask which one. Never diagnose or promise treatment."
+    )
+    return f"{(persona or DEFAULT_PERSONA).strip()} {fixed}"
+
+
+async def fetch_agent_prompt(client_id: str) -> str:
+    """The clinic's own prompt text from the backend; '' (use the default) on any problem."""
+    url = os.getenv("N8N_DENTAL_WEBHOOK_URL", "").strip()
+    token = os.getenv("N8N_DENTAL_WEBHOOK_TOKEN", "").strip()
+    if not url or not token:
+        return ""
+    try:
+        async with httpx.AsyncClient(timeout=3) as client:
+            response = await client.post(
+                url,
+                json={"client_id": client_id, "operation": "knowledge"},
+                headers={os.getenv("N8N_DENTAL_AUTH_HEADER", "Authorization"): token},
+            )
+        data = response.json()
+        prompt = str(data.get("agent_prompt") or "").strip() if data.get("ok") else ""
+        log.info("agent_prompt source=%s chars=%d", "clinic" if prompt else "default", len(prompt))
+        return prompt
+    except Exception as exc:
+        log.warning("agent_prompt_fetch_failed error=%s", type(exc).__name__)
+        return ""
+
+
+async def run_bot(
+    transport: BaseTransport, handle_sigint: bool, caller: dict[str, str] | None = None
+) -> None:
+    sarvam_key = need("SARVAM_API_KEY")
+    auth_id = need("PLIVO_AUTH_ID")
+    auth_token = need("PLIVO_AUTH_TOKEN")
+    caller = caller or {}
+    client_id = caller.get("client_id") or os.getenv("DEFAULT_CLIENT_ID", "saroj-dental")
+    caller_phone = _e164(caller.get("from", ""))
+    persona = await fetch_agent_prompt(client_id)
+
+    stt = SarvamRealtimeSTTService(
+        api_key=sarvam_key,
+        sample_rate=8000,
+        settings=SarvamRealtimeSTTService.Settings(
+            model=os.getenv("SARVAM_STT_MODEL", "saaras:v4"),
+            language="hi-IN",
+            mode="codemix",
+            stream_type="fast",
+        ),
+    )
+    llm = SarvamLLMService(
+        api_key=sarvam_key,
+        settings=SarvamLLMService.Settings(
+            model=os.getenv("SARVAM_LLM_MODEL", "sarvam-105b-conversations"),
+            system_instruction=build_instruction(persona),
+        ),
+    )
+    tts_settings = dict(
+        model=os.getenv("PLIVO_TTS_MODEL", "koyal-v1"),
+        voice=os.getenv("PLIVO_TTS_VOICE", "6uWzc4xFj31t4jNJUaED"),
+    )
+    tts_language = os.getenv("PLIVO_TTS_LANGUAGE", "auto").strip()
+    if tts_language and tts_language.lower() != "auto":
+        tts_settings["language"] = tts_language  # otherwise Plivo picks the language per sentence
+    tts_pace = os.getenv("PLIVO_TTS_PACE", "").strip()
+    tts_kwargs = dict(
+        auth_id=auth_id,
+        auth_token=auth_token,
+        url=os.getenv("PLIVO_TTS_URL", "wss://api.plivo.com"),
+        sample_rate=8000,
+    )
+    try:
+        extra = {"pace": float(tts_pace)} if tts_pace else {}
+        tts = PlivoTTSService(**tts_kwargs, settings=PlivoTTSService.Settings(**tts_settings, **extra))
+    except TypeError:
+        log.warning("tts_pace_not_supported; continuing without it")
+        tts = PlivoTTSService(**tts_kwargs, settings=PlivoTTSService.Settings(**tts_settings))
+    log.info("tts_settings voice=%s language=%s pace=%s", tts_settings["voice"][:6],
+             tts_settings.get("language", "auto"), tts_pace or "default")
+    date_context: dict[str, int] = {}
+    current_ist = now_ist()
+    date_context.update(month=current_ist.month, year=current_ist.year)
+    log.info("session_clock timezone=Asia/Kolkata current=%s", current_ist.isoformat())
+
+    async def dental_backend_tool(params) -> None:
+        """Call the authenticated n8n dental backend for one supported operation."""
+        operation = params.arguments.get("operation")
+        if operation not in READ_OPERATIONS | GATED_OPERATIONS:
+            await params.result_callback({"ok": False, "error": "Invalid operation or payload schema."})
+            return
+        if operation in GATED_OPERATIONS and os.getenv('N8N_WRITES_ENABLED', 'false').lower() != 'true':
+            await params.result_callback({'ok': False, 'error': 'Backend writes disabled pending verification'})
+            return
+        payload = params.arguments.get("payload") or {}
+        if not isinstance(payload, dict):
+            await params.result_callback(
+                {"ok": False, "error": "Invalid operation or payload schema."}
+            )
+            return
+        url = os.getenv("N8N_DENTAL_WEBHOOK_URL", "").strip()
+        token = os.getenv("N8N_DENTAL_WEBHOOK_TOKEN", "").strip()
+        if not url or not token:
+            await params.result_callback(
+                {"ok": False, "error": "Dental backend authentication is not configured."}
+            )
+            return
+        if operation == "availability":
+            raw_date = payload.get("date") or payload.get("slot")
+            normalized, date_error = normalize_date(
+                raw_date,
+                context_month=date_context.get("month"),
+                context_year=date_context.get("year"),
+            )
+            if date_error:
+                log.info("date_resolution status=clarification raw=%r", raw_date)
+                await params.result_callback({"ok": False, "operation": operation,
+                                              "error": "date_clarification_required",
+                                              "message": date_error})
+                return
+            resolved = datetime.fromisoformat(normalized).date()
+            date_context.update(month=resolved.month, year=resolved.year)
+            payload = {**payload, "date": normalized}
+            if "slot" in payload and "T" in str(payload["slot"]):
+                payload["slot"] = f"{normalized}{str(payload['slot'])[10:]}"
+            log.info("date_resolution status=resolved raw=%r iso=%s", raw_date, normalized)
+        payload = _complete_slot(payload, operation)
+        fields = {key: payload[key] for key in FORWARDED_FIELDS if key in payload}
+        if operation in ("book", "reschedule") and not fields.get("new_slot" if operation == "reschedule" else "slot"):
+            await params.result_callback({
+                "ok": False, "operation": operation, "error": "slot_required",
+                "message": ("No exact time was sent. Call availability for the day, pick one of the returned "
+                            "times the caller chose, and send it in the slot field (new_slot for reschedule) "
+                            "exactly as returned, for example 2026-12-19T16:00:00+05:30."),
+            })
+            return
+        call_uuid = caller.get('call_uuid', '')
+        if call_uuid and operation == 'summary':
+            fields['call_id'] = call_uuid
+        if call_uuid and operation == 'callback':
+            fields['event_id'] = f'{call_uuid}-callback'
+        if operation in CONFIRMED_OPERATIONS:
+            if fields.get('confirmed') is not True:
+                await params.result_callback({'ok': False, 'error': 'Explicit confirmation required'})
+                return
+        if operation in OWN_NUMBER_ONLY:
+            supplied = fields.get('phone')
+            if not caller_phone or (supplied and not _same_number(supplied, caller_phone)):
+                await params.result_callback({
+                    'ok': False, 'operation': operation, 'error': 'own_number_only',
+                    'message': ("For privacy I can only look up or change bookings made from the number "
+                                "you are calling from. I can arrange a callback from the clinic instead."),
+                })
+                return
+            fields['phone'] = caller_phone
+        elif operation == 'book' and caller_phone:
+            fields['phone'] = caller_phone  # a booking belongs to the number being called from
+        elif operation in {'book', 'callback'}:
+            fields['phone'] = _e164(fields.get('phone', '')) or caller_phone
+        request_body = {'client_id': client_id, 'operation': operation, **fields}
+        try:
+            tool_started = datetime.now(ZoneInfo("Asia/Kolkata"))
+            log.info("tool_call_start operation=%s", operation)
+            async with httpx.AsyncClient(timeout=10) as client:
+                response = await client.post(
+                    url,
+                    json=request_body,
+                    headers={
+                        os.getenv("N8N_DENTAL_AUTH_HEADER", "Authorization"): (
+                            token
+                        ),
+                        "Content-Type": "application/json",
+                    },
+                )
+                response.raise_for_status()
+                result = response.json()
+            if not isinstance(result, dict):
+                raise ValueError("Backend response must be a JSON object")
+            if not isinstance(result.get('ok'), bool):
+                raise ValueError("Backend response field 'ok' must be boolean")
+            if "operation" in result and result["operation"] != operation:
+                raise ValueError("Backend response operation mismatch")
+            tool_ms = (datetime.now(ZoneInfo("Asia/Kolkata")) - tool_started).total_seconds() * 1000
+            log.info("tool_call_end operation=%s ok=%s duration_ms=%.1f", operation, result['ok'], tool_ms)
+            if result.get("error") in {"valid_iso_date_required", "invalid date", "unavailable date"}:
+                await params.result_callback({"ok": False, "operation": operation,
+                                              "error": "date_clarification_required",
+                                              "message": "Please tell me the exact future date."})
+                return
+            await params.result_callback(
+                {"ok": result['ok'], "operation": operation, "data": result}
+            )
+        except (httpx.HTTPError, ValueError, json.JSONDecodeError) as exc:
+            await params.result_callback(
+                {"ok": False, "operation": operation, "error": str(exc)}
+            )
+
+    dental_tool = FunctionSchema(
+        name="dental_backend",
+        description=(
+            "Use the authenticated dental backend. Choose exactly one operation: "
+            "knowledge, availability, book, find, reschedule, cancel, callback, or summary. "
+            "Never claim an appointment was changed unless this tool returns ok=true."
+        ),
+        properties={
+            "operation": {
+                "type": "string",
+                "enum": [
+                    "knowledge",
+                    "availability",
+                    "book",
+                    "find",
+                    "reschedule",
+                    "cancel",
+                    "callback",
+                    "summary",
+                ],
+                "description": "The single backend operation to execute.",
+            },
+            "payload": {
+                "type": "object",
+                "description": (
+                    "Fields are sent flat to the backend. For availability send date as "
+                    "YYYY-MM-DD. For book, send BOTH fields date (YYYY-MM-DD) and slot, where slot is the "
+                    "full ISO time copied exactly from availability, e.g. 2026-12-19T16:00:00+05:30; "
+                    "for reschedule use new_slot the same way. Other fields: phone, booking_id, "
+                    "patient_alias, reason, confirmed=true only "
+                    "after explicit confirmation, whatsapp_consent=true only if the caller "
+                    "agreed to WhatsApp messages, and summary text for the summary operation. "
+                    "Booking ids, call ids and event ids are handled by the system."
+                ),
+                "additionalProperties": True,
+            },
+        },
+        required=["operation", "payload"],
+        handler=dental_backend_tool,
+    )
+    context = LLMContext(tools=[dental_tool])
+    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
+        context,
+        user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
+    )
+    pipeline = Pipeline(
+        [
+            transport.input(),
+            stt,
+            user_aggregator,
+            llm,
+            tts,
+            transport.output(),
+            assistant_aggregator,
+        ]
+    )
+    worker = PipelineWorker(
+        pipeline,
+        params=PipelineParams(
+            audio_in_sample_rate=8000,
+            audio_out_sample_rate=8000,
+            enable_metrics=True,
+            enable_usage_metrics=True,
+        ),
+    )
+    runner = WorkerRunner(handle_sigint=handle_sigint)
+    await runner.add_workers(worker)
+
+    async def notify_n8n(event: str, caller: dict[str, str]) -> None:
+        if os.getenv('N8N_LIFECYCLE_ENABLED', 'false').lower() != 'true':
+            return
+        url = os.getenv("N8N_DENTAL_WEBHOOK_URL", "").strip()
+        token = os.getenv("N8N_DENTAL_WEBHOOK_TOKEN", "").strip()
+        if not url or not token:
+            return
+        payload = {"event": event, "caller": caller, "language_mode": "hi-IN/codemix"}
+        async with httpx.AsyncClient(timeout=5) as client:
+            response = await client.post(
+                url,
+                json=payload,
+                headers={os.getenv("N8N_DENTAL_AUTH_HEADER", "Authorization"): token},
+            )
+            response.raise_for_status()
+
+    @transport.event_handler("on_client_connected")
+    async def on_connected(_transport, _client):
+        await notify_n8n("call_started", caller or {})
+        context.add_message({"role": "developer", "content": "Greet the caller briefly."})
+        await worker.queue_frames([LLMRunFrame()])
+
+    @transport.event_handler("on_client_disconnected")
+    async def on_disconnected(_transport, _client):
+        # Worker cancellation closes STT/TTS sockets and stops local state when
+        # Plivo sends the stream stop/hangup event.
+        await notify_n8n("call_ended", caller or {})
+        await runner.cancel()
+
+    await runner.run()
+
+
+async def bot(runner_args: RunnerArguments) -> None:
+    transport = await create_transport(
+        runner_args,
+        {"plivo": lambda: FastAPIWebsocketParams(audio_in_enabled=True, audio_out_enabled=True)},
+    )
+    caller = getattr(runner_args.websocket, "scope", {}).get("afterhours_caller", {})
+    await run_bot(transport, runner_args.handle_sigint, caller)

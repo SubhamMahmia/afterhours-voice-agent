@@ -1,0 +1,7 @@
+[Unit]
+Description=After Hours voice agent auto-update check
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/afterhours-updater/auto-update.sh

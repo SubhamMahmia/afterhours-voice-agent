@@ -1,0 +1,65 @@
+"""Run: python test_date_normalization.py  (no dependencies)."""
+from datetime import date
+
+from date_normalization import normalize_date
+
+TODAY = date(2026, 12, 18)  # a Friday
+
+
+def ok(text, expected, **kw):
+    got, err = normalize_date(text, today=TODAY, **kw)
+    assert (got, err) == (expected, None), f"{text!r}: got {(got, err)}, expected {expected}"
+
+
+def bad(text, contains, **kw):
+    got, err = normalize_date(text, today=TODAY, **kw)
+    assert got is None and err and contains.lower() in err.lower(), f"{text!r}: got {(got, err)}"
+
+
+# The inputs that were rejected before the fix
+ok("2026-12-19", "2026-12-19")
+ok("2026-12-19T11:00:00+05:30", "2026-12-19")
+ok("19 dec", "2026-12-19")
+ok("19 Dec 2026", "2026-12-19")
+ok("19/12/2026", "2026-12-19")
+ok("19-12-2026", "2026-12-19")
+ok("19/12", "2026-12-19")
+ok("saturday", "2026-12-19")
+ok("this saturday", "2026-12-19")
+ok("शनिवार", "2026-12-19")
+ok("shanivar", "2026-12-19")
+ok("19", "2026-12-19", context_month=12, context_year=2026)
+ok("august 5", "2027-08-05")            # 'august' used to become 'augu'
+ok("5 august", "2027-08-05")
+ok("5th August", "2027-08-05")
+ok("5 january", "2027-01-05")           # December -> January used to say 'passed'
+ok("5 जनवरी", "2027-01-05")
+ok("5 sept 2027", "2027-09-05")
+
+# Already worked, must keep working
+ok("19 December", "2026-12-19")
+ok("December 19", "2026-12-19")
+ok("19th December", "2026-12-19")
+ok("december 19th", "2026-12-19")
+ok("tomorrow", "2026-12-19")
+ok("kal", "2026-12-19")
+ok("parson", "2026-12-20")
+ok("aaj", "2026-12-18")
+ok("today", "2026-12-18")
+ok("18 December", "2026-12-18")
+ok("next friday", "2026-12-25")
+ok("next monday", "2026-12-21")
+
+# Must stay rejected
+bad("", "appointment date")
+bad("friday", "today is already friday")
+bad("this friday", "today is already friday")
+bad("शुक्रवार", "today is already friday")
+bad("19", "month")                       # no context month
+bad("1 august 2026", "passed")           # explicit past year
+bad("2026-12-17", "passed")
+bad("30 feb", "not valid")
+bad("32 dec", "not valid")
+bad("blah", "month")
+bad("17", "passed", context_month=12, context_year=2026)
+print("all date tests passed")
