@@ -224,12 +224,23 @@ assert "body" not in captured
 
 # booking: needs confirmation; consent + phone default from caller ID are forwarded
 out = call("book", {"slot": "2026-12-19T11:00:00+05:30", "patient_alias": "Asha"})
-assert out["error"] == "Explicit confirmation required"
+assert out["error"] == "confirmation_required" and out["operation"] == "book" and "confirmed=true" in out["message"]
 out = call("book", {"slot": "2026-12-19T11:00:00+05:30", "patient_alias": "Asha", "confirmed": True,
                     "whatsapp_consent": True, "reported_concern": "toothache"})
 b = captured["body"]
 assert out["ok"] and b["phone"] == "+919876543210" and b["whatsapp_consent"] is True
 assert b["reported_concern"] == "toothache" and b["client_id"] == "saroj-dental"
+
+# reschedule/cancel also require confirmed=true, with a message telling the model to resend
+# confirmed=true rather than re-asking the caller (the actual bug a real call hit: the model
+# re-asked the caller for "yes" forever because the first error gave it nothing to act on).
+caller_messages[:] = [{"role": "user", "content": "22 dec"}]
+assert call("availability", {"date": "22 dec"})["ok"]  # populate offered_slots for 22 Dec
+out = call("reschedule", {"booking_id": "B1", "new_slot": "2026-12-22T16:00:00+05:30"})
+assert out["error"] == "confirmation_required" and "confirmed=true" in out["message"]
+out = call("reschedule", {"booking_id": "B1", "new_slot": "2026-12-22T16:00:00+05:30", "confirmed": True})
+assert out["ok"] and captured["body"]["confirmed"] is True
+caller_messages[:] = [{"role": "user", "content": "19 dec"}]  # restore for the tests below
 
 # privacy: lookups/cancels only for the caller's own number
 out = call("find", {"phone": "+919111111111"})

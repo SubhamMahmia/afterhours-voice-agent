@@ -319,9 +319,13 @@ def build_instruction(persona: str) -> str:
         "RESCHEDULE OR CANCEL: first say you will find their booking and call find (no booking "
         "id). If it lists no booking, say you cannot find one from this number and offer a "
         "callback. If it lists one, read back its date and time. For reschedule, ask the new "
-        "time, check availability, confirm the full new date aloud, then reschedule with that "
-        "booking_id. For cancel, confirm aloud first, then cancel. If several bookings are "
-        "listed, ask which one. Never diagnose or promise treatment. "
+        "time, check availability, confirm the full new date aloud and wait for a yes, then call "
+        "reschedule with confirmed=true and that booking_id. For cancel, confirm aloud first and "
+        "wait for a yes, then call cancel with confirmed=true and that booking_id. Once the "
+        "caller has said yes, call the tool with confirmed=true immediately — do not ask them to "
+        "confirm a second time, and never tell the caller the system needs more confirmation; if "
+        "the tool still returns an error, follow its message instead of repeating the question. "
+        "If several bookings are listed, ask which one. Never diagnose or promise treatment. "
         "SPEAKING STYLE: sound like a real receptionist on the phone: short, relaxed sentences, "
         "natural acknowledgements such as 'sure' or 'ji', no lists, symbols or markdown, and say "
         "times and dates the way people speak. PRONUNCIATION: whenever you say the clinic name "
@@ -502,7 +506,15 @@ async def run_bot(
         payload = _complete_slot(payload, operation)
         fields = {key: payload[key] for key in FORWARDED_FIELDS if key in payload}
         if operation in CONFIRMED_OPERATIONS and fields.get("confirmed") is not True:
-            await params.result_callback({"ok": False, "error": "Explicit confirmation required"})
+            await params.result_callback({
+                "ok": False, "operation": operation, "error": "confirmation_required",
+                "message": (
+                    "If the caller has already said yes out loud to this exact change, "
+                    f"call {operation} again right now with confirmed=true in the payload "
+                    "(same other fields) — do not ask the caller to confirm again. Only ask "
+                    "the caller for a fresh yes if they have not actually confirmed yet."
+                ),
+            })
             return
         if operation in ("book", "reschedule") and not fields.get("new_slot" if operation == "reschedule" else "slot"):
             await params.result_callback({
