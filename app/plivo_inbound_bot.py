@@ -238,11 +238,73 @@ class RoomTone:
             return audio
 
 
+class RecordingTone:
+    """Loops a real recorded ambience clip (mono 16-bit PCM WAV) instead of synthetic noise.
+
+    Reads the file once in start() with the stdlib wave module (no extra dependency),
+    resamples it to the pipeline's sample rate with plain linear interpolation (numpy
+    is already a dependency via RoomTone), and loops it the same way RoomTone does.
+    Same contract: never raises into the call; on any problem it disables itself.
+    """
+
+    def __init__(self, path: str, volume: float = 0.05):
+        self.path = path
+        self.volume = max(0.0, min(float(volume), 0.3))
+        self.loop = None
+        self.pos = 0
+        self.failed = False
+
+    def start(self, sample_rate: int) -> None:
+        import wave
+        import numpy as np
+        with wave.open(self.path, "rb") as wf:
+            n_channels = wf.getnchannels()
+            sample_width = wf.getsampwidth()
+            src_rate = wf.getframerate()
+            raw = wf.readframes(wf.getnframes())
+        if sample_width != 2:
+            raise ValueError(f"ambience file must be 16-bit PCM, got {sample_width * 8}-bit")
+        data = np.frombuffer(raw, dtype=np.int16)
+        if n_channels > 1:
+            data = data.reshape(-1, n_channels).mean(axis=1)
+        data = data.astype(np.float64)
+        if src_rate != sample_rate and len(data) > 1:
+            src_t = np.arange(len(data)) / src_rate
+            dst_n = int(len(data) * sample_rate / src_rate)
+            dst_t = np.arange(dst_n) / sample_rate
+            data = np.interp(dst_t, src_t, data)
+        fade = int(sample_rate * 0.25)
+        if fade * 2 < len(data):
+            ramp = np.linspace(0.0, 1.0, fade)
+            data[:fade] = data[:fade] * ramp + data[-fade:] * (1.0 - ramp)
+            data = data[:-fade]
+        peak = np.max(np.abs(data)) or 1.0
+        self.loop = ((data / peak) * 32767.0 * self.volume).astype(np.int16)
+        self.pos = 0
+
+    def mix_bytes(self, audio: bytes) -> bytes:
+        if self.failed or self.loop is None or self.volume <= 0 or not audio:
+            return audio
+        try:
+            import numpy as np
+            x = np.frombuffer(audio, dtype=np.int16)
+            n = len(x)
+            idx = (self.pos + np.arange(n)) % len(self.loop)
+            self.pos = int((self.pos + n) % len(self.loop))
+            out = np.clip(x.astype(np.int32) + self.loop[idx].astype(np.int32), -32768, 32767)
+            return out.astype(np.int16).tobytes()
+        except Exception:
+            self.failed = True
+            log.exception("ambience_disabled_after_error")
+            return audio
+
+
 def make_ambience_mixer():
-    """Pipecat mixer wrapping RoomTone; None if disabled or Pipecat lacks the mixer API."""
-    # Default OFF: this is synthetic (filtered noise + a slow swell), not a real recording, and
-    # callers described it as an airy/buzzer-like sound rather than a real office. Re-enable only
-    # once we're mixing in an actual office ambience recording instead of generated noise.
+    """Pipecat mixer wrapping RoomTone/RecordingTone; None if disabled or Pipecat lacks the mixer API."""
+    # Default OFF: the synthetic generator (filtered noise + a slow swell) sounded like an
+    # airy buzzer, not a real office. Set AMBIENCE_FILE to a real recorded ambience clip
+    # (mono 16-bit PCM WAV) to use that instead, or leave it unset to fall back to the
+    # synthetic generator once AMBIENCE_ENABLED is turned on.
     if os.getenv("AMBIENCE_ENABLED", "false").strip().lower() in ("0", "false", "no", "off"):
         return None
     try:
@@ -250,7 +312,12 @@ def make_ambience_mixer():
     except Exception:
         log.warning("ambience_unavailable: pipecat mixer not importable")
         return None
-    tone = RoomTone(volume=float(os.getenv("AMBIENCE_VOLUME", "0.05") or 0.05))
+    volume = float(os.getenv("AMBIENCE_VOLUME", "0.05") or 0.05)
+    ambience_file = os.getenv("AMBIENCE_FILE", "").strip()
+    if ambience_file:
+        tone = RecordingTone(ambience_file, volume=volume)
+    else:
+        tone = RoomTone(volume=volume)
 
     class AmbienceMixer(BaseAudioMixer):
         async def start(self, sample_rate: int):

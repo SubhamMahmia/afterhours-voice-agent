@@ -389,6 +389,39 @@ def _ambience_tests():
     os.environ["AMBIENCE_ENABLED"] = "false"
     assert bot.make_ambience_mixer() is None
     del os.environ["AMBIENCE_ENABLED"]
+
+    # RecordingTone: loops a real WAV file instead of the synthetic generator, including
+    # resampling when the file's rate differs from the call's 8 kHz telephony rate.
+    import wave
+    import tempfile
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+        wav_path = f.name
+    try:
+        src_rate = 16000
+        t = np.arange(src_rate * 2) / src_rate  # 2 seconds
+        clip = (np.sin(2 * np.pi * 300 * t) * 20000).astype(np.int16)
+        with wave.open(wav_path, "wb") as wf:
+            wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(src_rate)
+            wf.writeframes(clip.tobytes())
+        rt = bot.RecordingTone(wav_path, volume=0.05)
+        rt.start(8000)  # resample 16 kHz file down to the call's 8 kHz
+        assert rt.loop is not None and len(rt.loop) > 0
+        out = rt.mix_bytes(silent)
+        assert len(out) == len(silent) and out != silent
+        a = np.frombuffer(out, dtype=np.int16)
+        assert 0 < np.abs(a).max() < 3000, np.abs(a).max()
+        for _ in range(500):  # loops across the file boundary without error
+            rt.mix_bytes(silent)
+        assert not rt.failed
+        missing = bot.RecordingTone("/nonexistent/path.wav", volume=0.05)
+        try:
+            missing.start(8000)
+            raised = False
+        except Exception:
+            raised = True
+        assert raised  # start() surfaces the error; make_ambience_mixer's caller catches it
+    finally:
+        os.remove(wav_path)
     print("ambience tests passed")
 
 
