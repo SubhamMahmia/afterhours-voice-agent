@@ -4,6 +4,7 @@ import os
 import json
 import logging
 import re
+import unicodedata
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import httpx
@@ -48,6 +49,37 @@ FORWARDED_FIELDS = (
     'call_id', 'summary', 'event_id', 'date', 'whatsapp_consent', 'reported_concern',
     'action_reason',
 )
+
+def _date_words(value: str) -> str:
+    return " ".join("".join(" " if unicodedata.category(ch).startswith("P") else ch
+                            for ch in unicodedata.normalize("NFKC", value).casefold()).split())
+
+
+def _caller_said_date(phrase: str, messages) -> bool:
+    if not isinstance(phrase, str) or not 1 <= len(phrase.strip()) <= 100:
+        return False
+    needle = _date_words(phrase)
+    if not needle:
+        return False
+    for msg in reversed(messages[-24:]):
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            content = " ".join(str(part.get("text", "")) for part in content
+                               if isinstance(part, dict) and part.get("type") == "text")
+        if not isinstance(content, str):
+            continue
+        words = " " + _date_words(content) + " "
+        if " " + needle + " " in words:
+            # Do not accept a shorter phrase that reverses the meaning.
+            if (needle in {"tomorrow", "week", "कल", "kal", "after tomorrow", "next day"}
+                and any(" " + longer + " " in words for longer in
+                        ("day after tomorrow", "not tomorrow", "next week", "कल नहीं", "kal nahi"))):
+                return False
+            return True
+    return False
+
 
 _TIME_KEYS = ("time", "slot_time", "start_time", "appointment_time", "preferred_time", "datetime", "slot_start")
 
@@ -263,8 +295,10 @@ def build_instruction(persona: str) -> str:
         "caller speaks Hindi or Hinglish; then match them and stay in that language, also when "
         "something goes wrong. If booking or a WhatsApp message is unavailable, say so in one "
         "short sentence in the caller's language and offer a callback from the clinic. "
-        "Resolve relative and spoken dates to future ISO dates before using availability; "
-        "never invent a year or send raw natural-language dates to the backend. "
+        "For availability, copy the date phrase verbatim from the caller into payload.date, "
+        "including words like next or day after. Never convert it to ISO or infer a weekday yourself. "
+        "The tool resolves it in India time. Use only the date label returned by the tool when reading "
+        "back the full date with the chosen time and the patient's name before asking for confirmation. "
         "At the start of a call use the knowledge operation to learn the clinic's name, "
         "hours, services and prices, and never invent any of them. "
         "Book, reschedule, cancel or arrange a callback only after the caller clearly "
@@ -413,6 +447,7 @@ async def run_bot(
     log.info("tts_settings voice=%s language=%s pace=%s", tts_settings["voice"][:6],
              tts_settings.get("language", "auto"), tts_pace or "default")
     date_context: dict[str, int] = {}
+    offered_slots: set[str] = set()
     current_ist = now_ist()
     date_context.update(month=current_ist.month, year=current_ist.year)
     log.info("session_clock timezone=Asia/Kolkata current=%s", current_ist.isoformat())
@@ -440,14 +475,20 @@ async def run_bot(
             )
             return
         if operation == "availability":
-            raw_date = payload.get("date") or payload.get("slot")
+            offered_slots.clear()
+            raw_date = payload.get("date")
+            if not _caller_said_date(raw_date, context.get_messages(truncate_large_values=True)):
+                await params.result_callback({"ok": False, "operation": operation,
+                                              "error": "date_not_grounded",
+                                              "message": "Ask the caller for the date and pass their exact date words."})
+                return
             normalized, date_error = normalize_date(
                 raw_date,
                 context_month=date_context.get("month"),
                 context_year=date_context.get("year"),
             )
             if date_error:
-                log.info("date_resolution status=clarification raw=%r", raw_date)
+                log.info("date_resolution status=clarification")
                 await params.result_callback({"ok": False, "operation": operation,
                                               "error": "date_clarification_required",
                                               "message": date_error})
@@ -457,9 +498,12 @@ async def run_bot(
             payload = {**payload, "date": normalized}
             if "slot" in payload and "T" in str(payload["slot"]):
                 payload["slot"] = f"{normalized}{str(payload['slot'])[10:]}"
-            log.info("date_resolution status=resolved raw=%r iso=%s", raw_date, normalized)
+            log.info("date_resolution status=resolved iso=%s", normalized)
         payload = _complete_slot(payload, operation)
         fields = {key: payload[key] for key in FORWARDED_FIELDS if key in payload}
+        if operation in CONFIRMED_OPERATIONS and fields.get("confirmed") is not True:
+            await params.result_callback({"ok": False, "error": "Explicit confirmation required"})
+            return
         if operation in ("book", "reschedule") and not fields.get("new_slot" if operation == "reschedule" else "slot"):
             await params.result_callback({
                 "ok": False, "operation": operation, "error": "slot_required",
@@ -473,10 +517,25 @@ async def run_bot(
             fields['call_id'] = call_uuid
         if call_uuid and operation == 'callback':
             fields['event_id'] = f'{call_uuid}-callback'
-        if operation in CONFIRMED_OPERATIONS:
-            if fields.get('confirmed') is not True:
-                await params.result_callback({'ok': False, 'error': 'Explicit confirmation required'})
+        if operation in ("book", "reschedule"):
+            selected = fields["new_slot" if operation == "reschedule" else "slot"]
+            if not isinstance(selected, str) or selected not in offered_slots:
+                await params.result_callback({"ok": False, "operation": operation,
+                                              "error": "slot_not_offered",
+                                              "message": "Check availability and confirm an exact returned slot first."})
                 return
+            if operation == "book":
+                name = fields.get("patient_alias")
+                if not isinstance(name, str) or not name.strip() or _date_words(name) in {
+                    "", "caller", "patient", "guest", "unknown", "not provided", "n a", "none"
+                }:
+                    await params.result_callback({"ok": False, "operation": operation,
+                                                  "error": "patient_name_required",
+                                                  "message": "Ask for the patient's name before booking."})
+                    return
+                fields["patient_alias"] = name.strip()
+            # Do not send a second, model-supplied date that can conflict with the verified slot.
+            fields["date"] = selected[:10]
         if operation in OWN_NUMBER_ONLY:
             supplied = fields.get('phone')
             if not caller_phone or (supplied and not _same_number(supplied, caller_phone)):
@@ -516,6 +575,15 @@ async def run_bot(
                 raise ValueError("Backend response operation mismatch")
             tool_ms = (datetime.now(ZoneInfo("Asia/Kolkata")) - tool_started).total_seconds() * 1000
             log.info("tool_call_end operation=%s ok=%s duration_ms=%.1f", operation, result['ok'], tool_ms)
+            if operation == "availability" and result["ok"]:
+                slots = result.get("available_slots")
+                if isinstance(slots, list):
+                    offered_slots.update(s for s in slots if isinstance(s, str)
+                                         and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+05:30", s)
+                                         and s.startswith(normalized + "T"))
+                result = {**result, "resolved_date_label": resolved.strftime("%A, %d %B %Y")}
+            if operation in ("book", "reschedule") and result["ok"]:
+                offered_slots.clear()
             if result.get("error") in {"valid_iso_date_required", "invalid date", "unavailable date"}:
                 await params.result_callback({"ok": False, "operation": operation,
                                               "error": "date_clarification_required",
@@ -554,8 +622,9 @@ async def run_bot(
             "payload": {
                 "type": "object",
                 "description": (
-                    "Fields are sent flat to the backend. For availability send date as "
-                    "YYYY-MM-DD. For book, send BOTH fields date (YYYY-MM-DD) and slot, where slot is the "
+                    "Fields are sent flat to the backend. For availability copy the exact spoken date "
+                    "phrase into date, e.g. 'परसों' or 'day after tomorrow'; never calculate it. "
+                    "Read back the resolved_date_label and selected time. For book, send slot as the "
                     "full ISO time copied exactly from availability, e.g. 2026-12-19T16:00:00+05:30; "
                     "for reschedule use new_slot the same way. Other fields: phone, booking_id, "
                     "patient_alias, reason, confirmed=true only "
