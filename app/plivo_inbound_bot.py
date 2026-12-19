@@ -669,8 +669,13 @@ async def run_bot(
                 })
                 return
             fields['phone'] = caller_phone
-        elif operation == 'book' and caller_phone:
-            fields['phone'] = caller_phone  # a booking belongs to the number being called from
+        elif operation in ('book', 'callback') and caller_phone:
+            # A booking belongs to the number being called from, and likewise a callback
+            # is placed to the person currently on the phone - never to a third-party
+            # number the model was told to pass through. Model-supplied phone is only a
+            # fallback for an anonymous/withheld caller who has no caller_phone at all
+            # and must give a number verbally for the clinic to call back.
+            fields['phone'] = caller_phone
         elif operation in {'book', 'callback'}:
             fields['phone'] = _e164(fields.get('phone', '')) or caller_phone
         request_body = {'client_id': client_id, 'operation': operation, **fields}
