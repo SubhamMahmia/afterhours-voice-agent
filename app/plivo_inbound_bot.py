@@ -292,7 +292,10 @@ def build_instruction(persona: str) -> str:
         "natural acknowledgements such as 'sure' or 'ji', no lists, symbols or markdown, and say "
         "times and dates the way people speak. PRONUNCIATION: whenever you say the clinic name "
         "Saroj, write it as सरोज (Devanagari) even inside an English "
-        "sentence, so the voice says it correctly; write every other word in the caller's language."
+        "sentence, so the voice says it correctly; write every other word in the caller's language. "
+        "GRAMMAR: you are a woman speaking; in Hindi/Hinglish always use feminine verb forms "
+        "(करूँगी, बता रही हूँ, कर रही हूँ, दूँगी, लूँगी) — never the masculine forms (करूँगा, "
+        "रहा हूँ, दूँगा, लूँगा) in any tense, present, future or past."
     )
     return f"{(persona or DEFAULT_PERSONA).strip()} {fixed}"
 
@@ -319,6 +322,49 @@ async def fetch_agent_prompt(client_id: str) -> str:
         return ""
 
 
+def build_llm(persona: str, sarvam_key: str):
+    """The agent's brain, swappable with one setting: LLM_PROVIDER=sarvam (default) | openai | gemini.
+
+    Switching providers never needs a code change or redeploy -- just set LLM_PROVIDER and the
+    matching API key as env vars on the server. Two providers do need a one-time package install
+    on the server first (noted below); until that's done, selecting them raises a clear error
+    instead of silently falling back, so a typo in the setting is never mistaken for Sarvam.
+    """
+    provider = os.getenv("LLM_PROVIDER", "sarvam").strip().lower()
+    instruction = build_instruction(persona)
+    if provider == "openai":
+        # one-time on the server: uv add "pipecat-ai[openai]" (or pip install), then set
+        # OPENAI_API_KEY. Model: OPENAI_LLM_MODEL (default gpt-4o-mini).
+        from pipecat.services.openai.llm import OpenAILLMService
+        return OpenAILLMService(
+            api_key=need("OPENAI_API_KEY"),
+            settings=OpenAILLMService.Settings(
+                model=os.getenv("OPENAI_LLM_MODEL", "gpt-4o-mini"),
+                system_instruction=instruction,
+            ),
+        )
+    if provider == "gemini":
+        # one-time on the server: uv add "pipecat-ai[google]" (or pip install), then set
+        # GOOGLE_API_KEY. Model: GEMINI_LLM_MODEL (default gemini-3.5-flash).
+        from pipecat.services.google.llm import GoogleLLMService
+        return GoogleLLMService(
+            api_key=need("GOOGLE_API_KEY"),
+            settings=GoogleLLMService.Settings(
+                model=os.getenv("GEMINI_LLM_MODEL", "gemini-3.5-flash"),
+                system_instruction=instruction,
+            ),
+        )
+    if provider not in ("", "sarvam"):
+        log.warning("unknown_llm_provider_falling_back_to_sarvam provider=%s", provider)
+    return SarvamLLMService(
+        api_key=sarvam_key,
+        settings=SarvamLLMService.Settings(
+            model=os.getenv("SARVAM_LLM_MODEL", "sarvam-105b-conversations"),
+            system_instruction=instruction,
+        ),
+    )
+
+
 async def run_bot(
     transport: BaseTransport, handle_sigint: bool, caller: dict[str, str] | None = None
 ) -> None:
@@ -340,13 +386,8 @@ async def run_bot(
             stream_type="fast",
         ),
     )
-    llm = SarvamLLMService(
-        api_key=sarvam_key,
-        settings=SarvamLLMService.Settings(
-            model=os.getenv("SARVAM_LLM_MODEL", "sarvam-105b-conversations"),
-            system_instruction=build_instruction(persona),
-        ),
-    )
+    llm = build_llm(persona, sarvam_key)
+    log.info("llm_provider provider=%s", os.getenv("LLM_PROVIDER", "sarvam").strip().lower() or "sarvam")
     tts_settings = dict(
         model=os.getenv("PLIVO_TTS_MODEL", "koyal-v1"),
         voice=os.getenv("PLIVO_TTS_VOICE", "Hiqcy02wuf8a4sCMcdNO"),

@@ -381,8 +381,46 @@ def _transcript_tests():
     print("transcript tests passed")
 
 
+def _llm_provider_tests():
+    bot = importlib.import_module("plivo_inbound_bot")
+    from pipecat.services.sarvam.llm import SarvamLLMService
+
+    old = os.environ.pop("LLM_PROVIDER", None)
+    try:
+        # Default (unset) must be Sarvam -- never silently try a provider with no key configured.
+        llm = bot.build_llm("test persona", "dummy-sarvam-key")
+        assert isinstance(llm, SarvamLLMService), type(llm)
+
+        # Explicit "sarvam" behaves the same as unset.
+        os.environ["LLM_PROVIDER"] = "sarvam"
+        assert isinstance(bot.build_llm("test persona", "dummy-sarvam-key"), SarvamLLMService)
+
+        # An unrecognized value must fall back to Sarvam (logged as a warning), never crash and
+        # never silently route to a provider nobody asked for.
+        os.environ["LLM_PROVIDER"] = "not-a-real-provider"
+        assert isinstance(bot.build_llm("test persona", "dummy-sarvam-key"), SarvamLLMService)
+
+        # Selecting openai/gemini without the matching API key env var must raise clearly
+        # (via need()), not fall back silently to Sarvam -- a misconfigured switch should be loud.
+        for provider in ("openai", "gemini"):
+            os.environ["LLM_PROVIDER"] = provider
+            try:
+                bot.build_llm("test persona", "dummy-sarvam-key")
+                raised = False
+            except Exception:
+                raised = True
+            assert raised, f"{provider} should raise without its API key configured"
+    finally:
+        if old is None:
+            os.environ.pop("LLM_PROVIDER", None)
+        else:
+            os.environ["LLM_PROVIDER"] = old
+    print("llm_provider tests passed")
+
+
 if __name__ == "__main__":
     _slot_tests()
     _prompt_tests()
     _ambience_tests()
     _transcript_tests()
+    _llm_provider_tests()
