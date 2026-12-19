@@ -72,10 +72,17 @@ def _caller_said_date(phrase: str, messages) -> bool:
             continue
         words = " " + _date_words(content) + " "
         if " " + needle + " " in words:
-            # Do not accept a shorter phrase that reverses the meaning.
+            # Do not accept a shorter phrase that reverses the meaning (old hardcoded cases).
             if (needle in {"tomorrow", "week", "कल", "kal", "after tomorrow", "next day"}
                 and any(" " + longer + " " in words for longer in
                         ("day after tomorrow", "not tomorrow", "next week", "कल नहीं", "kal nahi"))):
+                return False
+            # General case: the caller negated this exact phrase in the same turn,
+            # e.g. "not monday, tuesday please" - a bare substring match would
+            # otherwise accept "monday" even though the caller just ruled it out.
+            negated = re.search(
+                r"\b(not|nahi|nahin|ना|नहीं)\s+" + re.escape(needle) + r"\b", words)
+            if negated:
                 return False
             return True
     return False
@@ -111,7 +118,11 @@ def _complete_slot(payload: dict, operation: str) -> dict:
     day = str(payload.get("date") or "")[:10]
     if not re.match(r"^\d{4}-\d{2}-\d{2}$", day) and re.match(r"^\d{4}-\d{2}-\d{2}", current):
         day = current[:10]
-    clock = _parse_clock(current) if current else None
+    # A bare date (e.g. the model echoed 'date' into 'slot' with no time) must never be
+    # read as a clock value itself - '2026-12-22' would otherwise misparse as 20:22/20:00.
+    # Only try the dedicated time fields in that case.
+    current_is_bare_date = bool(re.match(r"^\d{4}-\d{2}-\d{2}$", current))
+    clock = _parse_clock(current) if current and not current_is_bare_date else None
     if clock is None:
         for k in _TIME_KEYS:
             if payload.get(k):
@@ -779,20 +790,41 @@ async def run_bot(
     await runner.add_workers(worker)
 
     async def notify_n8n(event: str, caller: dict[str, str]) -> None:
+        # Best-effort call-lifecycle ping: must never raise, never delay the greeting
+        # or call teardown, and never block on a slow/unreachable n8n (same discipline
+        # as send_transcript below). The backend's ordinary-operation branch requires
+        # top-level client_id/operation, which this previously never sent - it was
+        # silently rejected as clinic_unavailable rather than recorded. Sent through the
+        # same 'transcript' event branch (the only branch that doesn't require an
+        # operation) with a distinct call_id suffix so it never collides with the real
+        # transcript row for this call.
         if os.getenv('N8N_LIFECYCLE_ENABLED', 'false').lower() != 'true':
             return
         url = os.getenv("N8N_DENTAL_WEBHOOK_URL", "").strip()
         token = os.getenv("N8N_DENTAL_WEBHOOK_TOKEN", "").strip()
         if not url or not token:
             return
-        payload = {"event": event, "caller": caller, "language_mode": "hi-IN/codemix"}
-        async with httpx.AsyncClient(timeout=5) as client:
-            response = await client.post(
-                url,
-                json=payload,
-                headers={os.getenv("N8N_DENTAL_AUTH_HEADER", "Authorization"): token},
-            )
-            response.raise_for_status()
+        try:
+            payload = {
+                "event": "transcript",
+                "call_id": f"{caller.get('call_uuid', '')}-{event}",
+                "client_id": client_id,
+                "caller_phone": caller_phone,
+                "started_at": now_ist().isoformat(),
+                "ended_at": now_ist().isoformat(),
+                "duration_seconds": 0,
+                "turn_count": 0,
+                "transcript_text": f"[lifecycle event: {event}]",
+            }
+            async with httpx.AsyncClient(timeout=5) as client:
+                response = await client.post(
+                    url,
+                    json=payload,
+                    headers={os.getenv("N8N_DENTAL_AUTH_HEADER", "Authorization"): token},
+                )
+                response.raise_for_status()
+        except Exception:
+            log.exception("lifecycle_notify_failed; call itself is unaffected")
 
     call_started_at = now_ist()
 
