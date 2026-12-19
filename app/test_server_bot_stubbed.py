@@ -118,6 +118,10 @@ class Anything:
     Settings = staticmethod(lambda **k: k)
 
 captured = {}
+caller_messages = []
+class TestContext(Anything):
+    def get_messages(self, **kwargs): return caller_messages
+
 class FakeRunner:
     def __init__(self, **k):
         self.add_workers, self.run, self.cancel = AsyncMock(), AsyncMock(), AsyncMock()
@@ -132,7 +136,13 @@ class FakeClient:
     async def post(self, url, json=None, headers=None):
         captured["body"], captured["headers"] = json, headers
         resp = MagicMock(); resp.raise_for_status = lambda: None
-        resp.json = lambda: {"ok": True, "operation": json["operation"]}
+        def result():
+            body = {"ok": True, "operation": json["operation"]}
+            if json["operation"] == "availability":
+                body["available_slots"] = [json["date"] + t for t in
+                                           ("T11:00:00+05:30", "T16:00:00+05:30")]
+            return body
+        resp.json = result
         return resp
 
 module("httpx", AsyncClient=FakeClient, HTTPError=Exception)
@@ -145,7 +155,7 @@ for name, attrs in {
     "pipecat.pipeline": {}, "pipecat.pipeline.pipeline": {"Pipeline": Anything},
     "pipecat.pipeline.worker": {"PipelineParams": Anything, "PipelineWorker": Anything},
     "pipecat.processors": {}, "pipecat.processors.aggregators": {},
-    "pipecat.processors.aggregators.llm_context": {"LLMContext": Anything},
+    "pipecat.processors.aggregators.llm_context": {"LLMContext": TestContext},
     "pipecat.processors.aggregators.llm_response_universal": {
         "LLMContextAggregatorPair": lambda *a, **k: (MagicMock(), MagicMock()),
         "LLMUserAggregatorParams": Anything},
@@ -173,6 +183,9 @@ class Recording(FunctionSchema):
 bot.FunctionSchema = Recording
 asyncio.run(bot.run_bot(FakeTransport(), False, CALLER))
 handler = recorded["tool"].handler
+from datetime import date as _test_date
+_real_normalize = bot.normalize_date
+bot.normalize_date = lambda value, **kw: _real_normalize(value, today=_test_date(2026, 12, 19), **kw)
 
 
 def call(operation, payload):
@@ -183,13 +196,31 @@ def call(operation, payload):
     return params.result_callback.call_args.args[0]
 
 
-# availability now carries the date, and uses the client_id of the dialed number
-out = call("availability", {"date": "2026-12-19"})
-assert out["ok"] and captured["body"] == {"client_id": "saroj-dental", "operation": "availability", "date": "2026-12-19"}, captured
+# The failed real scenario: the model substituted Tuesday for spoken परसों.
+caller_messages[:] = [{"role": "assistant", "content": "2026-12-22"},
+                      {"role": "user", "content": "परसों शाम का समय है?"}]
+out = call("availability", {"date": "2026-12-22"})
+assert out["error"] == "date_not_grounded" and "body" not in captured
+out = call("availability", {"date": "परसों"})
+assert out["ok"] and captured["body"]["date"] == "2026-12-21"
+assert out["data"]["resolved_date_label"] == "Monday, 21 December 2026"
+out = call("book", {"slot": "2026-12-22T11:00:00+05:30", "patient_alias": "Asha", "confirmed": True})
+assert out["error"] == "slot_not_offered" and "body" not in captured
+out = call("book", {"slot": "2026-12-21T14:00:00+05:30", "patient_alias": "Asha", "confirmed": True})
+assert out["error"] == "slot_not_offered" and "body" not in captured
+caller_messages[:] = [{"role": "user", "content": "day after tomorrow, please"}]
+assert call("availability", {"date": "tomorrow"})["error"] == "date_not_grounded"
+caller_messages[:] = [{"role": "user", "content": "19 dec, please"}]
 out = call("availability", {"date": "19 dec"})
-assert captured["body"]["date"] != "" and out["ok"]
+assert out["ok"] and captured["body"] == {"client_id": "saroj-dental", "operation": "availability", "date": "2026-12-19"}, captured
+caller_messages[:] = [{"role": "user", "content": "blah"}]
 out = call("availability", {"date": "blah"})
 assert out["error"] == "date_clarification_required"
+assert call("book", {"slot": "2026-12-19T11:00:00+05:30", "patient_alias": "Asha", "confirmed": True})["error"] == "slot_not_offered"
+caller_messages[:] = [{"role": "user", "content": "19 dec"}]
+assert call("availability", {"date": "19 dec"})["ok"]
+assert call("book", {"slot": "2026-12-19T11:00:00+05:30", "patient_alias": "Caller", "confirmed": True})["error"] == "patient_name_required"
+assert "body" not in captured
 
 # booking: needs confirmation; consent + phone default from caller ID are forwarded
 out = call("book", {"slot": "2026-12-19T11:00:00+05:30", "patient_alias": "Asha"})
@@ -261,7 +292,9 @@ os.environ["N8N_WRITES_ENABLED"] = "true"
 CALLER3 = dict(CALLER, **{"from": "919876543210"})
 asyncio.run(bot.run_bot(FakeTransport(), False, CALLER3))
 handler = recorded["tool"].handler
-call("book", {"confirmed": True, "slot": "2026-12-19T16:00:00+05:30", "phone": "+911111111111"})
+assert call("availability", {"date": "19 dec"})["ok"]
+assert call("book", {"confirmed": True, "slot": "2026-12-19T16:00:00+05:30",
+                     "patient_alias": "Asha", "phone": "+911111111111"})["ok"]
 assert captured["body"]["phone"] == "+919876543210", captured["body"]
 call("find", {})
 assert captured["body"]["phone"] == "+919876543210", captured["body"]
