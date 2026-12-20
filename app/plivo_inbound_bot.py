@@ -865,8 +865,23 @@ async def run_bot(
         except Exception:
             log.exception("transcript_send_failed; call itself is unaffected")
 
+    already_greeted = False
+
     @transport.event_handler("on_client_connected")
     async def on_connected(_transport, _client):
+        # Some transports fire on_client_connected more than once for a single call
+        # (seen in production: the 'knowledge' lookup was fetched twice at the start
+        # of real calls, seconds apart, with nothing in between to explain a second
+        # genuine connect). Without this guard, every extra firing re-adds a 'greet
+        # the caller' instruction and re-runs the LLM mid-conversation, producing a
+        # stray, context-less reply alongside whatever the caller actually just said -
+        # which is exactly the 'agent says something twice in a row' pattern reported
+        # from a real call. Only the first connection should ever trigger the greeting.
+        nonlocal already_greeted
+        if already_greeted:
+            log.warning("on_client_connected_fired_again; ignoring duplicate greeting trigger")
+            return
+        already_greeted = True
         await notify_n8n("call_started", caller or {})
         context.add_message({"role": "developer", "content": "Greet the caller briefly."})
         await worker.queue_frames([LLMRunFrame()])
