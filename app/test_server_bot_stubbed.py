@@ -50,6 +50,13 @@ for key in ("ALLOWED_TEST_CALLER", "ALLOWED_CALLERS", "NUMBER_CLIENT_MAP", "DEFA
     os.environ.pop(key, None)
 server = importlib.import_module("plivo_inbound_server")
 
+# privacy: no speech or caller numbers in the log
+import logging
+assert logging.getLogger("uvicorn.error").level == logging.WARNING
+_record = {"message": "llm: Failed to parse function call arguments: {'name': 'Asha'}"}
+server._redact_speech(_record)
+assert _record["message"] == "llm: Failed to parse function call arguments: [redacted]"
+
 
 class FakeRequest:
     def __init__(self, frm, to="918031278797", uuid="u1"):

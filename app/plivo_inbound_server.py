@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 from xml.sax.saxutils import escape
 from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlsplit, urlunsplit
@@ -26,6 +27,33 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from starlette.responses import Response
 
 from call_limits import CallLimiter, digits, mask, max_call_seconds
+
+# What callers say, and their phone numbers, must not end up in the server log.
+# Pipecat (loguru) prints speech at DEBUG; uvicorn prints each WebSocket URL, which carries the
+# caller's number, at INFO. uvicorn sets up logging before importing this module, so these win.
+logging.getLogger("uvicorn.error").setLevel(logging.WARNING)
+
+# These Pipecat warnings quote what was said or heard: keep the warning, drop the quote.
+_SPEECH_WARNINGS = ("non-JSON Sarvam message:", "not speaking [",
+                    "parse function call arguments:", "Failed to parse JSON message:")
+
+
+def _redact_speech(record):
+    for marker in _SPEECH_WARNINGS:
+        head, found, _ = record["message"].partition(marker)
+        if found:
+            record["message"] = f"{head}{marker} [redacted]"
+
+
+try:
+    from loguru import logger as _pipecat_logger
+except ImportError:  # test environments without Pipecat
+    pass
+else:
+    _pipecat_logger.remove()
+    # diagnose=False: tracebacks must not print variable values (they can hold transcripts).
+    _pipecat_logger.add(sys.stderr, level="INFO", backtrace=False, diagnose=False)
+    _pipecat_logger.configure(patcher=_redact_speech)
 
 load_dotenv(override=False)
 log = logging.getLogger("afterhours.server")
