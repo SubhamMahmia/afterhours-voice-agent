@@ -48,6 +48,15 @@ _WEEKDAY_RE = re.compile(rf"(?:(this|next|coming|agle|अगले)\s+)?({_WEEKD
 _INVALID = "That date is not valid. Please tell me another date."
 _PASSED = "That date has passed. Which future date should I use?"
 _NEED_MONTH = "Please tell me the date with the month."
+_WHICH_DAY = "Which day would you like to come?"
+_TWO_DAYS = "Which of those two days would you prefer?"
+
+# A day word inside a longer phrase: "कल चलेगा", "इस Saturday को", "tomorrow evening".
+_DAY_WORDS = {"today": 0, "aaj": 0, "आज": 0, "tomorrow": 1, "kal": 1, "कल": 1,
+              "parso": 2, "parson": 2, "परसों": 2, "परसो": 2}
+_CLOCK_RE = re.compile(r"\d{1,2}:\d{2}|\d{1,2}\s*(?:बजे|baje|bje|a\.?m\.?|p\.?m\.?|o'?clock)")
+# "not tomorrow" or "next week": too easy to guess wrong, so ask.
+_UNSURE_RE = re.compile(r"\b(?:not|nahi|nahin|week|hafte|hafta)\b|नहीं|हफ्त|हफ़्त|सप्ताह")
 
 
 def now_ist() -> datetime:
@@ -80,6 +89,36 @@ def _build(day: int, month: int, year: int, *, explicit_year: bool, roll_year: b
     return resolved, None
 
 
+def _day_in_phrase(text: str, today: date) -> tuple[date | None, str | None]:
+    """The one day a phrase names, however many other words surround it."""
+    if _UNSURE_RE.search(text):
+        return None, _WHICH_DAY
+    rest = text.replace("day after tomorrow", " परसों ")
+    words = re.findall(r"[^\s?!.,;।]+", rest)
+    found: set[date] = set()
+    for index, word in enumerate(words):
+        if word in _DAY_WORDS:
+            found.add(today + timedelta(days=_DAY_WORDS[word]))
+        elif word in WEEKDAYS:
+            delta = (WEEKDAYS[word] - today.weekday()) % 7
+            if delta == 0:
+                if index == 0 or words[index - 1] not in {"next", "agle", "अगले"}:
+                    return None, (f"Today is already {_WEEKDAY_NAMES[WEEKDAYS[word]]}. "
+                                  "Do you mean today or next week? Please tell me the date.")
+                delta = 7
+            found.add(today + timedelta(days=delta))
+    if len(found) > 1:
+        return None, _TWO_DAYS
+    numbers = [int(n) for n in re.findall(r"\d+", _CLOCK_RE.sub(" ", rest))]
+    if not found:
+        return None, _NEED_MONTH if numbers else _WHICH_DAY
+    day = found.pop()
+    # A small number is a time ("kal 3"); a different date number is a conflict.
+    if any(n > 12 and n != day.day for n in numbers):
+        return None, _NEED_MONTH
+    return day, None
+
+
 def normalize_date(value: str, *, today: date | None = None,
                    context_month: int | None = None,
                    context_year: int | None = None) -> tuple[str | None, str | None]:
@@ -90,7 +129,7 @@ def normalize_date(value: str, *, today: date | None = None,
     text = _clean(value)
     for filler in (" तारीख", " tareekh", " tarikh"):
         text = text.replace(filler, "")
-    text = re.sub(r"\s+(ko|par|pe)$", "", text)
+    text = re.sub(r"\s+(ko|par|pe|को|पर|पे)$", "", text)
     text = re.sub(r"(?<=\d)(st|nd|rd|th)\b", "", text)  # 19th -> 19 (never touches 'august')
     text = _clean(re.sub(r"\b(the|of)\b|,", " ", text))
 
@@ -146,7 +185,7 @@ def normalize_date(value: str, *, today: date | None = None,
                                      int(year_text) if year_text else today.year,
                                      explicit_year=bool(year_text), roll_year=True, today=today)
         else:
-            return None, _NEED_MONTH
+            resolved, error = _day_in_phrase(text, today)
 
     if error or resolved is None:
         return None, error or _NEED_MONTH

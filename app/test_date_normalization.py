@@ -60,8 +60,22 @@ bad("1 august 2026", "passed")           # explicit past year
 bad("2026-12-17", "passed")
 bad("30 feb", "not valid")
 bad("32 dec", "not valid")
-bad("blah", "month")
+bad("blah", "which day")
 bad("17", "passed", context_month=12, context_year=2026)
+# A day word with other words around it (a real call failed on this)
+for phrase, expected in [("कल चलेगा", "2026-12-19"), ("कल शाम को", "2026-12-19"), ("कल 3 बजे", "2026-12-19"),
+                         ("kal 3 baje", "2026-12-19"), ("tomorrow evening", "2026-12-19"), ("कल चलेगा या कल possible है", "2026-12-19"),
+                         ("परसों चलेगा", "2026-12-20"), ("इस Saturday", "2026-12-19"), ("Saturday को", "2026-12-19"),
+                         ("कल 19 तारीख", "2026-12-19"), ("day after tomorrow morning", "2026-12-20")]:
+    ok(phrase, expected)
+ok("24 December को", "2026-12-24")
+ok("24 तारीख को", "2026-12-24", context_month=12, context_year=2026)
+bad("कल या परसों", "two days")
+bad("Saturday या फिर Sunday", "two days")
+bad("कल नहीं परसों", "which day")
+bad("next week", "which day")
+bad("कल 25 तारीख", "month")
+bad("आज Friday", "today is already friday")
 # how a near date is spoken
 AFTERNOON, NIGHT = datetime(2026, 12, 23, 14, 0), datetime(2026, 12, 23, 3, 26)
 assert spoken_day(date(2026, 12, 23), AFTERNOON) == "today / आज"
