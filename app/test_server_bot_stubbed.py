@@ -211,6 +211,10 @@ assert out["error"] == "date_not_grounded" and "body" not in captured
 out = call("availability", {"date": "परसों"})
 assert out["ok"] and captured["body"]["date"] == "2026-12-21"
 assert out["data"]["resolved_date_label"] == "Monday, 21 December 2026"
+_real_now = bot.now_ist
+bot.now_ist = lambda: _real_now().replace(year=2026, month=12, day=19, hour=14)
+assert call("availability", {"date": "परसों"})["data"]["say_date_as"] == "day after tomorrow / परसों"
+bot.now_ist = _real_now
 out = call("book", {"slot": "2026-12-22T11:00:00+05:30", "patient_alias": "Asha", "confirmed": True})
 assert out["error"] == "slot_not_offered" and "body" not in captured
 out = call("book", {"slot": "2026-12-21T14:00:00+05:30", "patient_alias": "Asha", "confirmed": True})
@@ -342,6 +346,7 @@ def _prompt_tests():
     assert custom.startswith("You are Rhea, calm and formal.") and "BOOKING FLOW" in custom and "Calendar:" in custom
     default = bot.build_instruction("")
     assert "Meera" in default and "BOOKING FLOW" in default
+    assert "SAYING THE DATE" in default and "full date" not in default
 
     class Resp:
         def __init__(self, d): self.d = d

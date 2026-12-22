@@ -1,7 +1,7 @@
 """Run: python test_date_normalization.py  (no dependencies)."""
-from datetime import date
+from datetime import date, datetime
 
-from date_normalization import normalize_date
+from date_normalization import normalize_date, spoken_day
 
 TODAY = date(2026, 12, 18)  # a Friday
 
@@ -62,4 +62,13 @@ bad("30 feb", "not valid")
 bad("32 dec", "not valid")
 bad("blah", "month")
 bad("17", "passed", context_month=12, context_year=2026)
+# how a near date is spoken
+AFTERNOON, NIGHT = datetime(2026, 12, 23, 14, 0), datetime(2026, 12, 23, 3, 26)
+assert spoken_day(date(2026, 12, 23), AFTERNOON) == "today / आज"
+assert spoken_day(date(2026, 12, 24), AFTERNOON) == "tomorrow / कल"
+assert spoken_day(date(2026, 12, 25), AFTERNOON) == "day after tomorrow / परसों"
+assert spoken_day(date(2026, 12, 28), AFTERNOON) == spoken_day(date(2026, 12, 22), AFTERNOON) == ""
+assert spoken_day(date(2026, 12, 24), NIGHT) == "tomorrow / कल, Thursday"
+assert spoken_day(date(2026, 12, 23), NIGHT) == "today / आज"
+
 print("all date tests passed")

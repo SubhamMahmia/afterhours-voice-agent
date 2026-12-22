@@ -151,3 +151,13 @@ def normalize_date(value: str, *, today: date | None = None,
     if error or resolved is None:
         return None, error or _NEED_MONTH
     return resolved.isoformat(), None
+
+
+def spoken_day(day: date, now: datetime) -> str:
+    """How a receptionist would name a near date ("tomorrow / कल"); "" for any other date."""
+    ahead = (day - now.date()).days
+    words = {0: "today / आज", 1: "tomorrow / कल", 2: "day after tomorrow / परसों"}.get(ahead, "")
+    # Just after midnight "kal" is easy to get wrong, so the weekday is said with it.
+    if words and ahead and now.hour < 5:
+        words = f"{words}, {day:%A}"
+    return words

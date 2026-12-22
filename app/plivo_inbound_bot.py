@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import httpx
 
-from date_normalization import normalize_date, now_ist
+from date_normalization import normalize_date, now_ist, spoken_day
 
 from dotenv import load_dotenv
 from pipecat.audio.vad.silero import SileroVADAnalyzer
@@ -368,7 +368,7 @@ def build_instruction(persona: str) -> str:
         f"{calendar_hint()}"
         "When the caller names a weekday, use the nearest upcoming one from the calendar "
         "(a weekday that is tomorrow means tomorrow); say 'next week' only if the caller does. "
-        "Before booking, say the full date aloud (weekday, day and month) and wait for a yes. "
+        "Before booking, read back the day, the time and the name, and wait for a yes. "
         "Start every call in English. Listen to the caller's first one or two sentences and "
         "identify whichever language or mix they are actually speaking — Hindi, Hinglish, or "
         "any other language you understand — then lock onto that one language for the rest of "
@@ -380,8 +380,13 @@ def build_instruction(persona: str) -> str:
         "say so in one short sentence in the caller's current language and offer a callback. "
         "For availability, copy the date phrase verbatim from the caller into payload.date, "
         "including words like next or day after. Never convert it to ISO or infer a weekday yourself. "
-        "The tool resolves it in India time. Use only the date label returned by the tool when reading "
-        "back the full date with the chosen time and the patient's name before asking for confirmation. "
+        "The tool resolves it in India time; never work a date out yourself. "
+        "SAYING THE DATE: when the availability result has say_date_as, name that day only that way, in "
+        "the caller's language (for example 'कल 3 बजे'), including in the read-back before booking and "
+        "in the final confirmation, and never add the calendar date. Only when there is no say_date_as, "
+        "say the weekday, day and month from resolved_date_label. "
+        "Never promise there will be no wait or delay; if the caller is worried about time, say the "
+        "clinic will try to keep to it. "
         "At the start of a call use the knowledge operation to learn the clinic's name, "
         "hours, services and prices, and never invent any of them. "
         "GREETING: open every call with exactly one short, natural line, for example "
@@ -406,8 +411,8 @@ def build_instruction(persona: str) -> str:
         "BOOKING FLOW: ask the preferred day and time and the caller's name, call availability for "
         "that date and offer only times it returns. If it says the clinic is closed that day or fully "
         "booked, tell the caller plainly (for example 'We are closed on Sundays') and offer the "
-        "next_open_dates; never say 'no slot available' for a closed day. Say the full date and time "
-        "aloud and wait for a yes. Then briefly ask if there is any specific problem or symptom (for "
+        "next_open_dates; never say 'no slot available' for a closed day. Read back the day (see "
+        "SAYING THE DATE), time and name, and wait for a yes. Then briefly ask if there is any specific problem or symptom (for "
         "example pain, sensitivity, a broken tooth) so the clinic knows before the visit; if they "
         "mention one, send it as reported_concern when you book. Then ask if they want a WhatsApp "
         "confirmation. Then book with confirmed=true, patient_alias set to their name, reason, "
@@ -710,6 +715,9 @@ async def run_bot(
                                          and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+05:30", s)
                                          and s.startswith(normalized + "T"))
                 result = {**result, "resolved_date_label": resolved.strftime("%A, %d %B %Y")}
+                say_as = spoken_day(resolved, now_ist())
+                if say_as:
+                    result["say_date_as"] = say_as
             if operation in ("book", "reschedule") and result["ok"]:
                 offered_slots.clear()
             if result.get("error") in {"valid_iso_date_required", "invalid date", "unavailable date"}:
@@ -752,7 +760,7 @@ async def run_bot(
                 "description": (
                     "Fields are sent flat to the backend. For availability copy the exact spoken date "
                     "phrase into date, e.g. 'परसों' or 'day after tomorrow'; never calculate it. "
-                    "Read back the resolved_date_label and selected time. For book, send slot as the "
+                    "When reading back, name the day with say_date_as if present, else resolved_date_label. For book, send slot as the "
                     "full ISO time copied exactly from availability, e.g. 2026-12-19T16:00:00+05:30; "
                     "for reschedule use new_slot the same way. Other fields: phone, booking_id, "
                     "patient_alias, reason, confirmed=true only "
