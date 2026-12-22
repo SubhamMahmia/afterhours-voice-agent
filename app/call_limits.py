@@ -35,7 +35,7 @@ def _env_int(name: str, default: int) -> int:
 
 
 def max_call_seconds() -> int:
-    return _env_int("MAX_CALL_SECONDS", 360) or 360
+    return _env_int("MAX_CALL_SECONDS", 900) or 900
 
 
 class CallLimiter:

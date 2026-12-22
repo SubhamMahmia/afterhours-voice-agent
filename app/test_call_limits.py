@@ -74,8 +74,8 @@ assert lim.admit("n2", "+919800000003")[0] is True
 lim = fresh(MAX_CONCURRENT_CALLS=0, MAX_CALLS_PER_CALLER_HOUR=0, MAX_CALLS_PER_DAY=0)
 assert all(lim.admit(f"z{i}", "+919800000001")[0] for i in range(20))
 os.environ["MAX_CALL_SECONDS"] = "abc"
-assert max_call_seconds() == 360
+assert max_call_seconds() == 900
 os.environ["MAX_CALL_SECONDS"] = "0"
-assert max_call_seconds() == 360
+assert max_call_seconds() == 900
 os.environ.pop("MAX_CALL_SECONDS")
 print("all call_limits tests passed")
