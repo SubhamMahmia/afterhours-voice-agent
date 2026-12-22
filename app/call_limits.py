@@ -77,7 +77,7 @@ class CallLimiter:
             return False, "daily_cap"
 
         key = digits(caller_number) or "anonymous"
-        per_hour = _env_int("MAX_CALLS_PER_CALLER_HOUR", 5)
+        per_hour = _env_int("MAX_CALLS_PER_CALLER_HOUR", 30)
         if key == "anonymous":
             per_hour *= 10  # withheld numbers share one bucket, so keep it roomy
         bucket = self._recent.setdefault(key, deque())
