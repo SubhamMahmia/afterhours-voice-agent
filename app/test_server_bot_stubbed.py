@@ -242,6 +242,15 @@ b = captured["body"]
 assert out["ok"] and b["phone"] == "+919876543210" and b["whatsapp_consent"] is True
 assert b["reported_concern"] == "toothache" and b["client_id"] == "saroj-dental"
 
+# WhatsApp is on for every booking without asking; only a refusal turns it off
+for sent, kept in ((None, True), (False, False), ("false", False)):
+    caller_messages[:] = [{"role": "user", "content": "19 dec"}]
+    assert call("availability", {"date": "19 dec"})["ok"]
+    wanted = {"slot": "2026-12-19T11:00:00+05:30", "patient_alias": "Asha", "confirmed": True}
+    if sent is not None:
+        wanted["whatsapp_consent"] = sent
+    assert call("book", wanted)["ok"] and captured["body"]["whatsapp_consent"] is kept
+
 # reschedule/cancel also require confirmed=true, with a message telling the model to resend
 # confirmed=true rather than re-asking the caller (the actual bug a real call hit: the model
 # re-asked the caller for "yes" forever because the first error gave it nothing to act on).
@@ -347,6 +356,8 @@ def _prompt_tests():
     default = bot.build_instruction("")
     assert "Meera" in default and "BOOKING FLOW" in default
     assert "SAYING THE DATE" in default and "full date" not in default
+    assert "never ask the caller whether to send a WhatsApp" in default
+    assert "ask if they want a WhatsApp" not in default
 
     class Resp:
         def __init__(self, d): self.d = d

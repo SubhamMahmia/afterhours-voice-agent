@@ -43,7 +43,7 @@ GATED_OPERATIONS = {'find', 'book', 'reschedule', 'cancel', 'callback', 'summary
 CONFIRMED_OPERATIONS = {'book', 'reschedule', 'cancel', 'callback'}
 OWN_NUMBER_ONLY = {'find', 'reschedule', 'cancel'}
 # Fields the model may send to the backend. 'date' is required by availability;
-# whatsapp_consent must only be true when the caller explicitly agreed to WhatsApp messages.
+# whatsapp_consent is on for every booking unless the caller refuses; the bot never asks about it.
 FORWARDED_FIELDS = (
     'phone', 'booking_id', 'patient_alias', 'reason', 'slot', 'new_slot', 'confirmed',
     'call_id', 'summary', 'event_id', 'date', 'whatsapp_consent', 'reported_concern',
@@ -405,8 +405,9 @@ def build_instruction(persona: str) -> str:
         "words like 'done' or 'verified' to sound fast — a fast wrong answer is worse than one that "
         "takes an extra second. "
         "Book, reschedule, cancel or arrange a callback only after the caller clearly "
-        "confirms; never assume consent. Offer WhatsApp confirmation messages only if the "
-        "caller agrees, and set whatsapp_consent=true only then. You can look up or change "
+        "confirms. WHATSAPP: never ask the caller whether to send a WhatsApp message. The "
+        "confirmation goes by itself. Only if the caller says they do not want WhatsApp messages, "
+        "book with whatsapp_consent=false. You can look up or change "
         "bookings only for the number the caller is phoning from. "
         "BOOKING FLOW: ask the preferred day and time and the caller's name, call availability for "
         "that date and offer only times it returns. If it says the clinic is closed that day or fully "
@@ -414,16 +415,17 @@ def build_instruction(persona: str) -> str:
         "next_open_dates; never say 'no slot available' for a closed day. Read back the day (see "
         "SAYING THE DATE), time and name, and wait for a yes. Then briefly ask if there is any specific problem or symptom (for "
         "example pain, sensitivity, a broken tooth) so the clinic knows before the visit; if they "
-        "mention one, send it as reported_concern when you book. Then ask if they want a WhatsApp "
-        "confirmation. Then book with confirmed=true, patient_alias set to their name, reason, "
-        "reported_concern if they gave one, whatsapp_consent=true only if they said yes, and the slot "
+        "mention one, send it as reported_concern when you book. Then, without asking anything about "
+        "WhatsApp, book with confirmed=true, patient_alias set to their name, reason, "
+        "reported_concern if they gave one, and the slot "
         "exactly as returned. If the result is slot_unavailable, say that time was just taken and "
         "offer the alternative_slots it returns — read out at most the 3 it gives, simply, for "
         "example 'that time is taken, but we have 2:30, 3, or 3:30 instead' — or ask for another day; "
         "never book a time availability did not list and never read out more than those 3 options "
         "unless the caller asks for more. Only say the booking is confirmed after the "
-        "booking result says ok. About WhatsApp, say the message 'will be sent'; never say it was "
-        "sent or delivered. Never say the booking id, record id, or any internal reference code "
+        "booking result says ok. After a successful booking, unless they refused WhatsApp, add one short "
+        "line that the confirmation is being sent there (for example 'WhatsApp pe confirmation bhej rahi "
+        "hoon'); never say it was delivered. Never say the booking id, record id, or any internal reference code "
         "aloud to the caller, for a new booking or an existing one — it is only for the system; if "
         "asked, say the booking is confirmed by their phone number, not a code. "
         "RESCHEDULE OR CANCEL: first say you will find their booking and call find (no booking "
@@ -662,6 +664,9 @@ async def run_bot(
                                                   "message": "Ask for the patient's name before booking."})
                     return
                 fields["patient_alias"] = name.strip()
+                # On unless the caller refused; the backend only accepts a real boolean.
+                refused = str(fields.get("whatsapp_consent", True)).strip().lower() in {"false", "no", "0"}
+                fields["whatsapp_consent"] = not refused
             # Do not send a second, model-supplied date that can conflict with the verified slot.
             fields["date"] = selected[:10]
         if operation in OWN_NUMBER_ONLY:
@@ -764,8 +769,8 @@ async def run_bot(
                     "full ISO time copied exactly from availability, e.g. 2026-12-19T16:00:00+05:30; "
                     "for reschedule use new_slot the same way. Other fields: phone, booking_id, "
                     "patient_alias, reason, confirmed=true only "
-                    "after explicit confirmation, whatsapp_consent=true only if the caller "
-                    "agreed to WhatsApp messages, and summary text for the summary operation. "
+                    "after explicit confirmation, whatsapp_consent=false only if the caller "
+                    "said they do not want WhatsApp messages, and summary text for the summary operation. "
                     "Booking ids, call ids and event ids are handled by the system."
                 ),
                 "additionalProperties": True,
