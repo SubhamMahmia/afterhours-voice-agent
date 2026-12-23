@@ -101,7 +101,22 @@ r = asyncio.run(server.answer(FakeRequest("919800000003", uuid="c3")))
 assert "busy" in r.content and "<Stream" not in r.content
 os.environ.pop("MAX_CONCURRENT_CALLS")
 
-# 5. kill switch and signature gate still work
+# 5. Plivo posts the hang-up to the same address: it frees the slot and is not counted as a call
+class PlivoEvent(FakeRequest):
+    def __init__(self, frm, event, uuid="h1"):
+        super().__init__(frm, uuid=uuid)
+        self._body += f"&Event={event}".encode()
+
+server.limiter = server.CallLimiter()
+assert "<Stream" in asyncio.run(server.answer(PlivoEvent("919800000009", "StartApp"))).content
+assert server.limiter.active_count() == 1
+for _ in range(2):  # while the slot is held, and again after it has been released
+    r = asyncio.run(server.answer(PlivoEvent("919800000009", "Hangup")))
+    assert r.media_type == "application/xml" and "<Stream" not in r.content and "<Speak>" not in r.content
+    assert server.limiter.active_count() == 0 and server.limiter._day_count == 1
+    assert len(server.limiter._recent["919800000009"]) == 1
+
+# 6. kill switch and signature gate still work
 os.environ["VOICE_CALLS_ENABLED"] = "false"
 try:
     asyncio.run(server.answer(FakeRequest("919876543210"))); raise AssertionError("should be 503")
@@ -109,10 +124,11 @@ except HTTPException as exc:
     assert exc.status_code == 503
 os.environ["VOICE_CALLS_ENABLED"] = "true"
 os.environ["PLIVO_VALIDATE_SIGNATURE"] = "true"
-try:
-    asyncio.run(server.answer(FakeRequest("919876543210"))); raise AssertionError("should be 403")
-except HTTPException as exc:
-    assert exc.status_code == 403
+for request in (FakeRequest("919876543210"), PlivoEvent("919876543210", "Hangup")):
+    try:
+        asyncio.run(server.answer(request)); raise AssertionError("should be 403")
+    except HTTPException as exc:
+        assert exc.status_code == 403
 os.environ["PLIVO_VALIDATE_SIGNATURE"] = "false"
 print("server tests passed")
 
@@ -327,6 +343,12 @@ assert call("availability", {"date": "19 dec"})["ok"]
 assert call("book", {"confirmed": True, "slot": "2026-12-19T16:00:00+05:30",
                      "patient_alias": "Asha", "phone": "+911111111111"})["ok"]
 assert captured["body"]["phone"] == "+919876543210", captured["body"]
+for given, flagged in (("+911111111111", True), ("9876543210", False), ("", False), ("3699", False)):
+    assert call("availability", {"date": "19 dec"})["ok"]
+    out = call("book", {"confirmed": True, "slot": "2026-12-19T16:00:00+05:30",
+                        "patient_alias": "Asha", "phone": given})
+    assert out["ok"] and ("phone_note" in out["data"]) is flagged, (given, out)
+    assert captured["body"]["phone"] == "+919876543210", captured["body"]
 call("find", {})
 assert captured["body"]["phone"] == "+919876543210", captured["body"]
 assert bot._e164("09876543210") == "+919876543210" and bot._e164("12") == ""
@@ -358,6 +380,10 @@ def _prompt_tests():
     assert "SAYING THE DATE" in default and "full date" not in default
     assert "never ask the caller whether to send a WhatsApp" in default
     assert "ask if they want a WhatsApp" not in default
+    assert "Never ask for a phone or callback number" in default and "number is hidden" not in default
+    assert "to the number they are calling from" in default
+    hidden = bot.build_instruction("", has_caller_id=False)
+    assert "number is hidden" in hidden and "Never ask for a phone" not in hidden
 
     class Resp:
         def __init__(self, d): self.d = d

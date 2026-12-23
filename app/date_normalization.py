@@ -51,6 +51,10 @@ _NEED_MONTH = "Please tell me the date with the month."
 _WHICH_DAY = "Which day would you like to come?"
 _TWO_DAYS = "Which of those two days would you prefer?"
 
+# "5 January" said in December means next year. "20 December" said on 23 December does not
+# mean next December: a date that passed in the last three months is asked again.
+_MAX_ROLL_AHEAD_DAYS = 275
+
 # A day word inside a longer phrase: "कल चलेगा", "इस Saturday को", "tomorrow evening".
 _DAY_WORDS = {"today": 0, "aaj": 0, "आज": 0, "tomorrow": 1, "kal": 1, "कल": 1,
               "parso": 2, "parson": 2, "परसों": 2, "परसो": 2}
@@ -74,7 +78,7 @@ def _year_from(text: str) -> int:
 
 def _build(day: int, month: int, year: int, *, explicit_year: bool, roll_year: bool,
            today: date) -> tuple[date | None, str | None]:
-    """Build a date; a past date with no stated year rolls into next year when allowed."""
+    """Build a date; a past date with no stated year rolls into next year when that is near."""
     try:
         resolved = date(year, month, day)
     except ValueError:
@@ -86,6 +90,8 @@ def _build(day: int, month: int, year: int, *, explicit_year: bool, roll_year: b
             resolved = date(year + 1, month, day)
         except ValueError:
             return None, _INVALID
+        if (resolved - today).days > _MAX_ROLL_AHEAD_DAYS:
+            return None, _PASSED
     return resolved, None
 
 

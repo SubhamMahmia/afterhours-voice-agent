@@ -361,8 +361,24 @@ DEFAULT_PERSONA = (
 )
 
 
-def build_instruction(persona: str) -> str:
+def build_instruction(persona: str, has_caller_id: bool = True) -> str:
     """Editable persona (from the clinic's agent_prompt) + fixed rules the clinic cannot switch off."""
+    if has_caller_id:
+        phone_rule = (
+            "PHONE NUMBER: the booking and its WhatsApp confirmation always go to the number the "
+            "caller is phoning from. Never ask for a phone or callback number, even if the clinic's "
+            "booking rules say to. If the caller gives a different number, do not just say okay: tell "
+            "them plainly, in their language, that it goes to the number they are calling from. "
+        )
+        sent_to = "the number they are calling from"
+        sent_example = "'Isi number pe WhatsApp confirmation bhej rahi hoon'"
+    else:
+        phone_rule = (
+            "PHONE NUMBER: the caller's number is hidden, so before booking or arranging a callback "
+            "ask for their mobile number, read it back, and send it as phone. "
+        )
+        sent_to = "the number they gave"
+        sent_example = "'WhatsApp pe confirmation bhej rahi hoon'"
     fixed = (
         f"The authoritative current date/time is {now_ist().isoformat()} in Asia/Kolkata. "
         f"{calendar_hint()}"
@@ -409,6 +425,7 @@ def build_instruction(persona: str) -> str:
         "confirmation goes by itself. Only if the caller says they do not want WhatsApp messages, "
         "book with whatsapp_consent=false. You can look up or change "
         "bookings only for the number the caller is phoning from. "
+        f"{phone_rule}"
         "BOOKING FLOW: ask the preferred day and time and the caller's name, call availability for "
         "that date and offer only times it returns. If it says the clinic is closed that day or fully "
         "booked, tell the caller plainly (for example 'We are closed on Sundays') and offer the "
@@ -424,8 +441,9 @@ def build_instruction(persona: str) -> str:
         "never book a time availability did not list and never read out more than those 3 options "
         "unless the caller asks for more. Only say the booking is confirmed after the "
         "booking result says ok. After a successful booking, unless they refused WhatsApp, add one short "
-        "line that the confirmation is being sent there (for example 'WhatsApp pe confirmation bhej rahi "
-        "hoon'); never say it was delivered. Never say the booking id, record id, or any internal reference code "
+        f"line that the confirmation is being sent on WhatsApp to {sent_to} (for example "
+        f"{sent_example}); never say it was delivered. "
+        "Never say the booking id, record id, or any internal reference code "
         "aloud to the caller, for a new booking or an existing one — it is only for the system; if "
         "asked, say the booking is confirmed by their phone number, not a code. "
         "RESCHEDULE OR CANCEL: first say you will find their booking and call find (no booking "
@@ -478,7 +496,7 @@ async def fetch_agent_prompt(client_id: str) -> str:
         return ""
 
 
-def build_llm(persona: str, sarvam_key: str):
+def build_llm(persona: str, sarvam_key: str, has_caller_id: bool = True):
     """The agent's brain, swappable with one setting: LLM_PROVIDER=sarvam (default) | openai | gemini.
 
     Switching providers never needs a code change or redeploy -- just set LLM_PROVIDER and the
@@ -487,7 +505,7 @@ def build_llm(persona: str, sarvam_key: str):
     instead of silently falling back, so a typo in the setting is never mistaken for Sarvam.
     """
     provider = os.getenv("LLM_PROVIDER", "sarvam").strip().lower()
-    instruction = build_instruction(persona)
+    instruction = build_instruction(persona, has_caller_id)
     if provider == "openai":
         # one-time on the server: uv add "pipecat-ai[openai]" (or pip install), then set
         # OPENAI_API_KEY. Model: OPENAI_LLM_MODEL (default gpt-4o-mini).
@@ -542,7 +560,7 @@ async def run_bot(
             stream_type="fast",
         ),
     )
-    llm = build_llm(persona, sarvam_key)
+    llm = build_llm(persona, sarvam_key, has_caller_id=bool(caller_phone))
     log.info("llm_provider provider=%s", os.getenv("LLM_PROVIDER", "sarvam").strip().lower() or "sarvam")
     tts_settings = dict(
         model=os.getenv("PLIVO_TTS_MODEL", "koyal-v1"),
@@ -725,6 +743,13 @@ async def run_bot(
                     result["say_date_as"] = say_as
             if operation in ("book", "reschedule") and result["ok"]:
                 offered_slots.clear()
+            dictated = _e164(str(payload.get("phone") or ""))
+            if (operation in ("book", "callback") and result["ok"] and caller_phone and dictated
+                    and not _same_number(dictated, caller_phone)):
+                # The other number is not used; the caller must hear that, not just "okay".
+                result = {**result, "phone_note": (
+                    "The different number was not used. Tell the caller plainly that this goes to "
+                    "the number they are calling from.")}
             if result.get("error") in {"valid_iso_date_required", "invalid date", "unavailable date"}:
                 await params.result_callback({"ok": False, "operation": operation,
                                               "error": "date_clarification_required",

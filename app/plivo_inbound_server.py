@@ -202,6 +202,7 @@ def _polite_hangup(reason: str) -> Response:
 
 @app.api_route('/', methods=['GET', 'POST'])
 async def answer(request: Request):
+    """Answer a Plivo call with the audio stream; Plivo's hang-up notice arrives here too."""
     if os.getenv('VOICE_CALLS_ENABLED', 'false').lower() != 'true':
         raise HTTPException(status_code=503, detail='Voice sessions disabled pending verification')
     form = {
@@ -213,6 +214,13 @@ async def answer(request: Request):
     from_number = form.get('From') or request.query_params.get('From', '')
     to_number = form.get('To') or request.query_params.get('To', '')
     call_uuid = form.get('CallUUID') or request.query_params.get('CallUUID', '')
+    if (form.get('Event') or request.query_params.get('Event', '')).lower() == 'hangup':
+        # Plivo's Hangup URL is this same address. This says a call has ended: free its slot
+        # if it is still held, and do not count it as a new call.
+        limiter.release(call_uuid)
+        log.info("call_ended from=%s active=%d", mask(from_number), limiter.active_count())
+        return Response(content='<?xml version="1.0" encoding="UTF-8"?>\n<Response></Response>',
+                        media_type="application/xml")
     client_id = await _resolve_client(to_number)
     if client_id is None:
         log.warning("call_rejected reason=unknown_number to=%s", mask(to_number))

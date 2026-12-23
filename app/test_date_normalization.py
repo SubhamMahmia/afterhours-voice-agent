@@ -62,6 +62,9 @@ bad("30 feb", "not valid")
 bad("32 dec", "not valid")
 bad("blah", "which day")
 bad("17", "passed", context_month=12, context_year=2026)
+# A date that has only just gone by is asked again, not moved a year on (a real call offered 2027)
+for gone in ("6 December", "6th December", "December 17", "17/12", "10 नवंबर", "1 october"):
+    bad(gone, "passed")
 # A day word with other words around it (a real call failed on this)
 for phrase, expected in [("कल चलेगा", "2026-12-19"), ("कल शाम को", "2026-12-19"), ("कल 3 बजे", "2026-12-19"),
                          ("kal 3 baje", "2026-12-19"), ("tomorrow evening", "2026-12-19"), ("कल चलेगा या कल possible है", "2026-12-19"),
