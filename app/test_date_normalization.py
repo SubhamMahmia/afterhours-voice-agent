@@ -89,3 +89,12 @@ assert spoken_day(date(2026, 12, 24), NIGHT) == "tomorrow / कल, Thursday"
 assert spoken_day(date(2026, 12, 23), NIGHT) == "today / आज"
 
 print("all date tests passed")
+
+# a date said together with a time (heard on a real call, 24 Dec 2026)
+from datetime import date as _d
+from date_normalization import normalize_date as _n
+_t = _d(2026, 12, 24)
+for _p in ("25th December around 4 PM.", "25 दिसंबर को 4 बजे", "December 25 at 4:00 pm", "कल 25 December"):
+    assert _n(_p, today=_t) == ("2026-12-25", None), (_p, _n(_p, today=_t))
+assert _n("कल 27 December", today=_t)[0] is None
+print("date-with-time tests passed")

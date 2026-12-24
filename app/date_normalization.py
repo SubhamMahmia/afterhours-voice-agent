@@ -125,6 +125,28 @@ def _day_in_phrase(text: str, today: date) -> tuple[date | None, str | None]:
     return day, None
 
 
+def _date_in_phrase(text: str, today: date) -> tuple[date | None, str | None] | None:
+    """A day and month among other words ("25 december around 4 pm"); None when there is not exactly one."""
+    if _UNSURE_RE.search(text):
+        return None
+    rest = _CLOCK_RE.sub(" ", text)
+    words = re.findall(r"[^\s?!.,;।]+", rest)
+    found = []
+    for first, second in zip(words, words[1:]):
+        number, month = (first, second) if first.isdigit() else (second, first)
+        if number.isdigit() and len(number) <= 2 and month in MONTHS:
+            found.append((int(number), MONTHS[month]))
+    if len(found) != 1:
+        return None
+    year = re.search(r"\b(20\d\d)\b", rest)
+    resolved, error = _build(found[0][0], found[0][1], int(year.group(1)) if year else today.year,
+                             explicit_year=bool(year), roll_year=True, today=today)
+    # "कल, 27 December": the two disagree, so ask.
+    if resolved and any(w in _DAY_WORDS and today + timedelta(days=_DAY_WORDS[w]) != resolved for w in words):
+        return None, _TWO_DAYS
+    return resolved, error
+
+
 def normalize_date(value: str, *, today: date | None = None,
                    context_month: int | None = None,
                    context_year: int | None = None) -> tuple[str | None, str | None]:
@@ -191,7 +213,7 @@ def normalize_date(value: str, *, today: date | None = None,
                                      int(year_text) if year_text else today.year,
                                      explicit_year=bool(year_text), roll_year=True, today=today)
         else:
-            resolved, error = _day_in_phrase(text, today)
+            resolved, error = _date_in_phrase(text, today) or _day_in_phrase(text, today)
 
     if error or resolved is None:
         return None, error or _NEED_MONTH
