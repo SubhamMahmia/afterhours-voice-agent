@@ -566,3 +566,21 @@ def _speech_tests():
 
 
 _speech_tests()
+
+
+def _language_tests():
+    bot = importlib.import_module("plivo_inbound_bot")
+    said = lambda *lines: [{"role": "user", "content": t} for t in lines]
+    assert bot.caller_speaks_english([])
+    assert bot.caller_speaks_english(said("Hello"))
+    assert not bot.caller_speaks_english(said("मुझे booking करनी है"))
+    assert not bot.caller_speaks_english(said("December को appointment book करनी है"))
+    assert bot.caller_speaks_english(said("मुझे booking करनी है", "Can you tell me the price?"))
+    assert not bot.caller_speaks_english(said("I want an appointment", "कल चार बजे"))
+    assert not bot.caller_speaks_english(said("कल आना है", "Saturday", "okay"))
+    text = bot.build_instruction("")
+    assert "lock onto" not in text and "always open the call in English" in text
+    print("language tests passed")
+
+
+_language_tests()

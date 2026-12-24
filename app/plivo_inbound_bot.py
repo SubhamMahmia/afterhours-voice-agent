@@ -402,19 +402,28 @@ def english_numbers(text: str) -> str:
     return re.sub(r"\d+", plain, text)
 
 
+_SHORT_REPLIES = set("hello hi hey yes yeah no ok okay sure thanks thank you bye sir madam haan ji".split())
+
+
 def caller_speaks_english(messages) -> bool:
-    """True when the caller's last few turns are mostly Latin script (speech-to-text writes Hindi in Devanagari)."""
-    said = []
-    for msg in messages or []:
-        if isinstance(msg, dict) and msg.get("role") == "user":
-            content = msg.get("content", "")
-            if isinstance(content, list):
-                content = " ".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
-            said.append(str(content))
-    recent = " ".join(said[-3:])
-    latin = len(re.findall(r"[A-Za-z]", recent))
-    hindi = sum(1 for ch in recent if "\u0900" <= ch <= "\u097f")
-    return latin > 0 and hindi < 0.25 * (latin + hindi)
+    """Language of the caller's latest real sentence; English before they have said one.
+
+    Speech-to-text writes Hindi in Devanagari. A lone English word or name is not a switch.
+    """
+    for msg in reversed(messages or []):
+        if not (isinstance(msg, dict) and msg.get("role") == "user"):
+            continue
+        content = msg.get("content", "")
+        if isinstance(content, list):
+            content = " ".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
+        text = re.sub(r"\d+(?:st|nd|rd|th)?", " ", str(content).lower())
+        words = re.findall(r"[a-z\u0900-\u0963']+", text)
+        hindi = sum(1 for w in words if re.search(r"[\u0900-\u097f]", w))
+        if hindi:
+            return hindi * 3 < len(words)
+        if len([w for w in words if w not in _SHORT_REPLIES]) >= 2:
+            return True
+    return True
 
 
 _LEADING_JI = re.compile(r"(^|[.?!।]\s*)जी(?:\s*[,।]\s*|\s+(?=\S)|\s*$)")
@@ -475,14 +484,12 @@ def build_instruction(persona: str, has_caller_id: bool = True) -> str:
         "When the caller names a weekday, use the nearest upcoming one from the calendar "
         "(a weekday that is tomorrow means tomorrow); say 'next week' only if the caller does. "
         "Before booking, read back the day, the time and the name, and wait for a yes. "
-        "Start every call in English. Listen to the caller's first one or two sentences and "
-        "identify whichever language or mix they are actually speaking — Hindi, Hinglish, or "
-        "any other language you understand — then lock onto that one language for the rest of "
-        "the call. Once locked, keep speaking only that language: do not drift back to English "
-        "or switch again on your own, even if a reply, an error, or something going wrong tempts "
-        "you to default back to English — stay in the caller's language through every part of "
-        "the call. Only switch again if the caller themselves clearly switches language first; "
-        "then match the new one the same way. If booking or a WhatsApp message is unavailable, "
+        "LANGUAGE: always open the call in English. After that, answer in the language of the "
+        "caller's latest sentence: English if they spoke English, Hindi or Hinglish if they spoke "
+        "Hindi or Hinglish. Check this on every turn and switch as soon as they switch, in either "
+        "direction. A single word or name (hello, yes, ok, haan, a day, a time) is not a switch. "
+        "This overrides any earlier line about staying in one language for the whole call. "
+        "If booking or a WhatsApp message is unavailable, "
         "say so in one short sentence in the caller's current language and offer a callback. "
         "For availability, copy the date phrase verbatim from the caller into payload.date, "
         "including words like next or day after. Never convert it to ISO or infer a weekday yourself. "
@@ -497,9 +504,9 @@ def build_instruction(persona: str, has_caller_id: bool = True) -> str:
         "clinic will try to keep to it. "
         "At the start of a call use the knowledge operation to learn the clinic's name, "
         "hours, services and prices, and never invent any of them. "
-        "GREETING: open every call with exactly one short, natural line, for example "
-        "'Hello, Saroj Dental Clinic se baat kar rahi hoon, kaise help kar sakti hoon?' in the "
-        "caller's language once it is known, then stop and wait for the caller to speak. Never "
+        "GREETING: open every call with exactly one short, natural line in English, for example "
+        "'Hello, thank you for calling सरोज Dental Clinic. How can I help you?', then stop and "
+        "wait for the caller to speak. Never "
         "say a second greeting line, never repeat the clinic name or welcome again, and never "
         "follow your own opening line with another line before the caller has said anything. "
         "NUMBERS AND LANGUAGE: when the caller speaks English, or says they do not know Hindi, "
@@ -1098,7 +1105,7 @@ async def run_bot(
             return
         already_greeted = True
         await notify_n8n("call_started", caller or {})
-        context.add_message({"role": "developer", "content": "Greet the caller briefly."})
+        context.add_message({"role": "developer", "content": "Greet the caller briefly, in English."})
         await worker.queue_frames([LLMRunFrame()])
 
     @transport.event_handler("on_client_disconnected")
