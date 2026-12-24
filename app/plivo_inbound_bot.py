@@ -670,7 +670,7 @@ async def run_bot(
         tts_settings["language"] = tts_language  # otherwise Plivo picks the language per sentence
     # Natural pace by default. 1.08 (8% faster than normal) was making the voice sound rushed
     # and mechanical rather than like a person on the phone.
-    tts_pace = os.getenv("PLIVO_TTS_PACE", "1.08").strip()
+    tts_pace = os.getenv("PLIVO_TTS_PACE", "1.15").strip()
     tts_kwargs = dict(
         auth_id=auth_id,
         auth_token=auth_token,
