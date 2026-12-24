@@ -42,6 +42,11 @@ WEEKDAYS.update({
     "सोमवार": 0, "मंगलवार": 1, "बुधवार": 2, "गुरुवार": 3, "बृहस्पतिवार": 3,
     "शुक्रवार": 4, "शनिवार": 5, "रविवार": 6,
 })
+# Speech-to-text often writes English day names in Hindi script.
+for _i, _spellings in enumerate((
+        "मंडे मन्डे", "ट्यूसडे ट्यूज़डे ट्यूजडे", "वेडनेसडे वेडनसडे वेन्सडे", "थर्सडे वीरवार",
+        "फ्राइडे फ़्राइडे", "सैटरडे सैटर्डे सटरडे", "संडे सन्डे सण्डे इतवार")):
+    WEEKDAYS.update(dict.fromkeys(_spellings.split(), _i))
 _WEEKDAY_ALT = "|".join(sorted((re.escape(k) for k in WEEKDAYS), key=len, reverse=True))
 _WEEKDAY_RE = re.compile(rf"(?:(this|next|coming|agle|अगले)\s+)?({_WEEKDAY_ALT})")
 
@@ -57,7 +62,8 @@ _MAX_ROLL_AHEAD_DAYS = 275
 
 # A day word inside a longer phrase: "कल चलेगा", "इस Saturday को", "tomorrow evening".
 _DAY_WORDS = {"today": 0, "aaj": 0, "आज": 0, "tomorrow": 1, "kal": 1, "कल": 1,
-              "parso": 2, "parson": 2, "परसों": 2, "परसो": 2}
+              "parso": 2, "parson": 2, "परसों": 2, "परसो": 2,
+              "टुडे": 0, "टुमारो": 1, "टुमॉरो": 1, "टुमोरो": 1}
 _CLOCK_RE = re.compile(r"\d{1,2}:\d{2}|\d{1,2}\s*(?:बजे|baje|bje|a\.?m\.?|p\.?m\.?|o'?clock)")
 # "not tomorrow" or "next week": too easy to guess wrong, so ask.
 _UNSURE_RE = re.compile(r"\b(?:not|nahi|nahin|week|hafte|hafta)\b|नहीं|हफ्त|हफ़्त|सप्ताह")
@@ -100,6 +106,7 @@ def _day_in_phrase(text: str, today: date) -> tuple[date | None, str | None]:
     if _UNSURE_RE.search(text):
         return None, _WHICH_DAY
     rest = text.replace("day after tomorrow", " परसों ")
+    rest = re.sub(r"डे आफ़?्?टर टु(?:मा|मॉ|मो)रो", " परसों ", rest)
     words = re.findall(r"[^\s?!.,;।]+", rest)
     found: set[date] = set()
     for index, word in enumerate(words):

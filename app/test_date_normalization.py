@@ -98,3 +98,14 @@ for _p in ("25th December around 4 PM.", "25 दिसंबर को 4 बज�
     assert _n(_p, today=_t) == ("2026-12-25", None), (_p, _n(_p, today=_t))
 assert _n("कल 27 December", today=_t)[0] is None
 print("date-with-time tests passed")
+
+# relative days and weekdays, as said on calls (today = Thursday 24 Dec 2026)
+_DAYS = {"25": ("कल", "कल की booking कर दो", "book tomorrow", "टुमारो"),
+         "26": ("परसों", "परसों की booking कर दो", "day after tomorrow", "डे आफ्टर टुमारो",
+                "Saturday", "book on Saturday", "शनिवार को", "सैटरडे की"),
+         "27": ("Sunday", "संडे", "इतवार को"),
+         "28": ("next Monday", "मंडे", "अगले सोमवार")}
+for _day, _phrases in _DAYS.items():
+    for _p in _phrases:
+        assert _n(_p, today=_t) == (f"2026-12-{_day}", None), (_p, _n(_p, today=_t))
+print("relative-day tests passed")
