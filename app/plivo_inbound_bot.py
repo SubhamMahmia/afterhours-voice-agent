@@ -351,6 +351,96 @@ def make_ambience_mixer():
     return AmbienceMixer()
 
 
+_ONES = ("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
+         "fifteen sixteen seventeen eighteen nineteen").split()
+_TENS = "_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()
+_ORDINALS = {"one": "first", "two": "second", "three": "third", "five": "fifth", "eight": "eighth",
+             "nine": "ninth", "twelve": "twelfth"}
+
+
+def number_words(n: int) -> str:
+    """0 .. 99,99,999 in Indian English words; anything longer is read digit by digit."""
+    if n < 20:
+        return _ONES[n]
+    if n < 100:
+        return _TENS[n // 10] + (f" {_ONES[n % 10]}" if n % 10 else "")
+    for size, name in ((100000, "lakh"), (1000, "thousand"), (100, "hundred")):
+        if size <= n < 10000000:
+            head, rest = divmod(n, size)
+            return f"{number_words(head)} {name}" + (f" {number_words(rest)}" if rest else "")
+    return " ".join(_ONES[int(d)] for d in str(n))
+
+
+def _ordinal(n: int) -> str:
+    words = number_words(n).split()
+    last = words[-1]
+    words[-1] = _ORDINALS.get(last) or (last[:-1] + "ieth" if last.endswith("y") else last + "th")
+    return " ".join(words)
+
+
+def english_numbers(text: str) -> str:
+    """Spell digits out in English, so the voice cannot read them in Hindi."""
+    text = re.sub(r"(?<=\d),(?=\d)", "", text)
+    text = re.sub(r"(?:₹|\bRs\.?|\bINR)\s*(\d+)(?:\s*(?:rupees|रुपये|रुपए))?", r"\1 rupees", text)
+    text = re.sub(r"रुपये|रुपए", "rupees", text)
+
+    def clock(m):
+        hour, minute = int(m.group(1)), int(m.group(2))
+        if minute == 0:
+            return number_words(hour)
+        return f"{number_words(hour)} {'oh ' if minute < 10 else ''}{number_words(minute)}"
+
+    text = re.sub(r"\b(\d{1,2}):([0-5]\d)", clock, text)
+    text = re.sub(r"\b(\d{1,2})(?:st|nd|rd|th)\b", lambda m: _ordinal(int(m.group(1))), text)
+
+    def plain(m):
+        digits = m.group(0)
+        if len(digits) >= 7:  # phone numbers
+            return " ".join(_ONES[int(d)] for d in digits)
+        return number_words(int(digits))
+
+    return re.sub(r"\d+", plain, text)
+
+
+def caller_speaks_english(messages) -> bool:
+    """True when the caller's last few turns are mostly Latin script (speech-to-text writes Hindi in Devanagari)."""
+    said = []
+    for msg in messages or []:
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            content = msg.get("content", "")
+            if isinstance(content, list):
+                content = " ".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
+            said.append(str(content))
+    recent = " ".join(said[-3:])
+    latin = len(re.findall(r"[A-Za-z]", recent))
+    hindi = sum(1 for ch in recent if "\u0900" <= ch <= "\u097f")
+    return latin > 0 and hindi < 0.25 * (latin + hindi)
+
+
+_LEADING_JI = re.compile(r"(^|[.?!।]\s*)जी(?:\s*[,।]\s*|\s+(?=\S)|\s*$)")
+
+
+def soften_ji(text: str, state: dict) -> str:
+    """Let the first sentence-opening 'जी' of a call through and drop the later ones."""
+    def keep_first(m):
+        state["ji"] = state.get("ji", 0) + 1
+        return m.group(0) if state["ji"] == 1 else m.group(1)
+
+    return _LEADING_JI.sub(keep_first, text)
+
+
+def goodbye_line(messages) -> str:
+    if caller_speaks_english(messages):
+        return "Thank you for calling. Bye, take care."
+    return "Call करने के लिए धन्यवाद। Bye."
+
+
+def silence_action(state: dict) -> str:
+    """What to do after the caller has been silent: 'ask' once, then 'end'. A finished booking ends at once."""
+    state["silent"] = state.get("silent", 0) + 1
+    return "end" if state.get("done") or state["silent"] >= 2 else "ask"
+
+
 DEFAULT_PERSONA = (
     "You are Meera, a warm, concise female dental receptionist for an Indian clinic. "
     "Speak naturally in Hindi, Indian English, or Hinglish, matching the caller. In Hindi, use "
@@ -410,6 +500,15 @@ def build_instruction(persona: str, has_caller_id: bool = True) -> str:
         "caller's language once it is known, then stop and wait for the caller to speak. Never "
         "say a second greeting line, never repeat the clinic name or welcome again, and never "
         "follow your own opening line with another line before the caller has said anything. "
+        "NUMBERS AND LANGUAGE: when the caller speaks English, or says they do not know Hindi, "
+        "use only English words: say noon, afternoon or o'clock, never a Hindi word such as बारह, "
+        "दोपहर or बजे. Write times and prices as digits, for example 12:00 PM and ₹500. "
+        "Do not start sentences with 'जी'; use it at most once in a whole call. "
+        "ENDING THE CALL: you can hang up, with the end_call tool. When the caller's request is done, "
+        "ask once whether they need anything else. When they say no or bye, or ask you to cut the "
+        "call, call end_call straight away with a short goodbye in their language, and write no other "
+        "text in that turn. Never call end_call while a question or a booking is still open, and never "
+        "say the call is cut without calling end_call. "
         "NEVER FAKE A RESULT: 'checking', 'verifying', 'one moment' or any similar phrase is only "
         "allowed in the same turn as an actual availability, book, reschedule, cancel or find tool "
         "call — never say it and then wait, and never say it again without a new tool call since "
@@ -571,19 +670,47 @@ async def run_bot(
         tts_settings["language"] = tts_language  # otherwise Plivo picks the language per sentence
     # Natural pace by default. 1.08 (8% faster than normal) was making the voice sound rushed
     # and mechanical rather than like a person on the phone.
-    tts_pace = os.getenv("PLIVO_TTS_PACE", "1.0").strip()
+    tts_pace = os.getenv("PLIVO_TTS_PACE", "1.08").strip()
     tts_kwargs = dict(
         auth_id=auth_id,
         auth_token=auth_token,
         url=os.getenv("PLIVO_TTS_URL", "wss://api.plivo.com"),
         sample_rate=8000,
     )
+    call_state: dict = {}
+    context = None
+
+    async def clean_speech(text: str, _kind) -> str:
+        try:
+            text = soften_ji(text, call_state)
+            if context is not None and caller_speaks_english(
+                    context.get_messages(truncate_large_values=True)):
+                text = english_numbers(text)
+        except Exception:  # never lose a sentence because of the clean-up
+            log.exception("speech_clean_up_failed")
+        return text
+
+    # Whole sentences, so numbers and words are not split while they are rewritten.
     try:
-        extra = {"pace": float(tts_pace)} if tts_pace else {}
-        tts = PlivoTTSService(**tts_kwargs, settings=PlivoTTSService.Settings(**tts_settings, **extra))
+        from pipecat.services.tts_service import TextAggregationMode
+        extras = {"text_aggregation_mode": TextAggregationMode.SENTENCE,
+                  "text_transforms": [("*", clean_speech)]}
+    except ImportError:
+        log.warning("speech_clean_up_not_supported")
+        extras = {}
+    # Pipecat calls the speed setting "speed"; "pace" is tried for other versions.
+    speeds = [{"speed": float(tts_pace)}, {"pace": float(tts_pace)}] if tts_pace else []
+    for speed in speeds + [{}]:
+        try:
+            settings = PlivoTTSService.Settings(**tts_settings, **speed)
+            break
+        except TypeError:
+            log.warning("tts_speed_setting_not_supported name=%s", next(iter(speed), "none"))
+    try:
+        tts = PlivoTTSService(**tts_kwargs, settings=settings, **extras)
     except TypeError:
-        log.warning("tts_pace_not_supported; continuing without it")
-        tts = PlivoTTSService(**tts_kwargs, settings=PlivoTTSService.Settings(**tts_settings))
+        log.warning("speech_clean_up_not_supported")
+        tts = PlivoTTSService(**tts_kwargs, settings=settings)
     log.info("tts_settings voice=%s language=%s pace=%s", tts_settings["voice"][:6],
              tts_settings.get("language", "auto"), tts_pace or "default")
     date_context: dict[str, int] = {}
@@ -755,6 +882,8 @@ async def run_bot(
                                               "error": "date_clarification_required",
                                               "message": "Please tell me the exact future date."})
                 return
+            if result['ok'] and operation in CONFIRMED_OPERATIONS:
+                call_state["done"] = True
             await params.result_callback(
                 {"ok": result['ok'], "operation": operation, "data": result}
             )
@@ -763,6 +892,30 @@ async def run_bot(
                 {"ok": False, "operation": operation, "error": str(exc)}
             )
 
+    async def hang_up(goodbye: str) -> None:
+        """Speak the goodbye, then end the pipeline; Pipecat's Plivo serializer then cuts the call."""
+        if call_state.get("ending"):
+            return
+        call_state["ending"] = True
+        from pipecat.frames.frames import EndFrame, TTSSpeakFrame
+        log.info("hang_up_by_agent")
+        await worker.queue_frames([TTSSpeakFrame(goodbye), EndFrame()])
+
+    async def end_call_tool(params) -> None:
+        from pipecat.frames.frames import FunctionCallResultProperties
+        goodbye = str(params.arguments.get("goodbye") or "").strip()[:200]
+        await params.result_callback({"ok": True}, properties=FunctionCallResultProperties(run_llm=False))
+        await hang_up(goodbye or goodbye_line(context.get_messages(truncate_large_values=True)))
+
+    end_tool = FunctionSchema(
+        name="end_call",
+        description=("Say goodbye and hang up. Use only when the caller's request is finished and they "
+                     "said no to more help, said bye, or asked you to cut the call."),
+        properties={"goodbye": {"type": "string",
+                                "description": "One short goodbye sentence in the caller's language."}},
+        required=["goodbye"],
+        handler=end_call_tool,
+    )
     dental_tool = FunctionSchema(
         name="dental_backend",
         description=(
@@ -804,11 +957,30 @@ async def run_bot(
         required=["operation", "payload"],
         handler=dental_backend_tool,
     )
-    context = LLMContext(tools=[dental_tool])
+    context = LLMContext(tools=[dental_tool, end_tool])
+    silence_seconds = float(os.getenv("CALLER_SILENCE_SECONDS", "10") or 10)
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
         context,
-        user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
+        user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer(),
+                                            user_idle_timeout=silence_seconds),
     )
+
+    @user_aggregator.event_handler("on_user_turn_started")
+    async def on_caller_speaks(_aggregator, *_args):
+        call_state["silent"] = 0
+
+    @user_aggregator.event_handler("on_user_turn_idle")
+    async def on_caller_silent(_aggregator, *_args):
+        if call_state.get("ending"):
+            return
+        messages = context.get_messages(truncate_large_values=True)
+        if silence_action(call_state) == "end":
+            await hang_up(goodbye_line(messages))
+            return
+        from pipecat.frames.frames import TTSSpeakFrame
+        line = ("Are you still there? Can I help with anything else?" if caller_speaks_english(messages)
+                else "Hello, आप line पर हैं? और कुछ help चाहिए?")
+        await worker.queue_frames([TTSSpeakFrame(line)])
     pipeline = Pipeline(
         [
             transport.input(),
@@ -876,6 +1048,9 @@ async def run_bot(
         # never block on a slow/unreachable n8n. Failures are logged and swallowed.
         if os.getenv('TRANSCRIPT_LOGGING_ENABLED', 'true').lower() != 'true':
             return
+        if call_state.get("transcript_sent"):
+            return
+        call_state["transcript_sent"] = True
         url = os.getenv("N8N_DENTAL_WEBHOOK_URL", "").strip()
         token = os.getenv("N8N_DENTAL_WEBHOOK_TOKEN", "").strip()
         if not url or not token:
@@ -933,6 +1108,9 @@ async def run_bot(
         await runner.cancel()
 
     await runner.run()
+    if call_state.get("ending"):  # we hung up, so no disconnect event is guaranteed
+        await notify_n8n("call_ended", caller or {})
+        await send_transcript()
 
 
 

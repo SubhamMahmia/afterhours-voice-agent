@@ -550,3 +550,19 @@ if __name__ == "__main__":
     _ambience_tests()
     _transcript_tests()
     _llm_provider_tests()
+
+
+def _speech_tests():
+    bot = importlib.import_module("plivo_inbound_bot")
+    assert bot.english_numbers("12:00 PM, ₹500") == "twelve PM, five hundred rupees"
+    english = [{"role": "user", "content": "I don't know Hindi, please talk in English"}]
+    hindi = [{"role": "user", "content": "कल 4 बजे का booking कर दीजिए"}]
+    assert bot.caller_speaks_english(english) and not bot.caller_speaks_english(hindi)
+    state = {}
+    assert bot.soften_ji("जी, बताइए।", state) == "जी, बताइए।"
+    assert bot.soften_ji("जी, कल मिलते हैं। संजीव जी?", state) == "कल मिलते हैं। संजीव जी?"
+    assert bot.silence_action({}) == "ask" and bot.silence_action({"done": True}) == "end"
+    print("speech and hang-up tests passed")
+
+
+_speech_tests()
